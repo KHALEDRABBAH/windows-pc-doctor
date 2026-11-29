@@ -1,0 +1,57 @@
+name: "⭐ Share Your Review & Results"
+description: "Leave an honest review, Before/After metrics, or suggestions for Windows PC Doctor!"
+title: "[Review] "
+labels: ["review", "feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying **Windows PC Doctor**! Your feedback helps improve the skill for everyone.
+        *(Feel free to write in English or Arabic!)*
+  - type: dropdown
+    id: rating
+    attributes:
+      label: Overall Rating
+      options:
+        - "⭐⭐⭐⭐⭐ (5/5 — Saved my PC!)"
+        - "⭐⭐⭐⭐ (4/5 — Very helpful)"
+        - "⭐⭐⭐ (3/5 — Good, room to improve)"
+        - "⭐⭐ (2/5 — Needs work)"
+        - "⭐ (1/5 — Did not help)"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Your User Profile
+      options:
+        - "Gamer"
+        - "Developer / AI"
+        - "Creator / Editor"
+        - "Student / Office"
+        - "Mixed / General Windows User"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: AI Agent Used
+      placeholder: "e.g., Antigravity, Claude Code, Cursor, Codex CLI, Gemini CLI"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Before & After Results (Optional)
+      description: Share how much disk space, RAM, or crash fixes you achieved!
+      placeholder: |
+        - C: Free Space: 12 GB -> 45 GB (+33 GB)
+        - RAM Free: 2.1 GB -> 6.4 GB
+        - Crashes fixed: Event 2004 OOM & WHEA-17
+  - type: textarea
+    id: feedback
+    attributes:
+      label: What Worked Great & What Should We Improve?
+      placeholder: "Share your honest thoughts, ideas, or any phase we can make even smoother..."
+    validations:
+      required: true

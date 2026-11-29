@@ -1,0 +1,27 @@
+name: "💡 Submit a Windows Pitfall / Fix"
+description: "Know a tricky Windows 10/11 bug, false positive, or real-world fix? Add it to the skill!"
+title: "[Pitfall] "
+labels: ["enhancement", "pitfall"]
+body:
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom / Error Signature
+      description: Include Event IDs, error codes, or browser/OS versions if known.
+      placeholder: "e.g., Event ID 4101 on Windows 11 24H2 when..."
+    validations:
+      required: true
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: Root Cause
+      placeholder: "Why does this happen?"
+    validations:
+      required: true
+  - type: textarea
+    id: safe_fix
+    attributes:
+      label: Proven Safe Fix & Verification Step
+      placeholder: "Exact safe fix and how to verify it worked..."
+    validations:
+      required: true

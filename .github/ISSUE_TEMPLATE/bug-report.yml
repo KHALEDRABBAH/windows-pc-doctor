@@ -1,0 +1,19 @@
+name: "🐛 Bug Report / False Positive"
+description: "Report a script error, encoding issue, or false positive."
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: os_ver
+    attributes:
+      label: Windows & PowerShell Version
+      placeholder: "e.g., Windows 11 24H2, PowerShell 5.1"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What Happened?
+      placeholder: "Describe the issue or paste the error output (remove any personal info)..."
+    validations:
+      required: true

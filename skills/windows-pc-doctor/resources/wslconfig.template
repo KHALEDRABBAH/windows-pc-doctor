@@ -1,0 +1,18 @@
+# Adaptive WSL2 Memory & CPU Limit Configuration
+# Save as: %USERPROFILE%\.wslconfig
+# Apply with: wsl --shutdown (when no active WSL/Docker workloads are running)
+#
+# Recommended presets by host RAM:
+#   - 8 GB RAM host  -> memory=2GB,  processors=2, swap=2GB
+#   - 16 GB RAM host -> memory=4GB,  processors=4, swap=2GB
+#   - 32 GB RAM host -> memory=10GB, processors=6, swap=4GB
+#   - 64 GB RAM host -> memory=16GB, processors=8, swap=4GB
+
+[wsl2]
+memory=4GB
+processors=4
+swap=2GB
+
+[experimental]
+autoMemoryReclaim=gradual
+sparseVhd=true
