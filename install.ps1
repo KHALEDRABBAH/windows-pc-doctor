@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    One-click installer for the Windows PC Doctor AI Agent Skill.
+    One-click installer for the Windows PC Doctor v2.0.0 Modular AI Agent Skill Suite.
 .DESCRIPTION
-    Copies skills\windows-pc-doctor into the selected AI coding agent skill directory
-    (Antigravity, Claude Code, Cursor, Codex/Shared, or current project .agents\skills).
+    Installs windows-pc-doctor, pc-health-orchestrator, and all 6 independent read-only
+    diagnostic skills into the selected AI coding agent skill directory.
 .EXAMPLE
     .\install.ps1
     .\install.ps1 -Target all
@@ -16,17 +16,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$src = Join-Path $PSScriptRoot 'skills\windows-pc-doctor'
-if (-not (Test-Path (Join-Path $src 'SKILL.md'))) {
-    throw "Skill source not found at: $src"
+$skillsSrcRoot = Join-Path $PSScriptRoot 'skills'
+$skillDirs = @(Get-ChildItem $skillsSrcRoot -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'SKILL.md') })
+if ($skillDirs.Count -eq 0) {
+    throw "No skills found under: $skillsSrcRoot"
 }
 
 $targetsMap = [ordered]@{
-    antigravity = Join-Path $env:USERPROFILE '.gemini\config\skills\windows-pc-doctor'
-    claude      = Join-Path $env:USERPROFILE '.claude\skills\windows-pc-doctor'
-    cursor      = Join-Path $env:USERPROFILE '.cursor\skills\windows-pc-doctor'
-    codex       = Join-Path $env:USERPROFILE '.agents\skills\windows-pc-doctor'
-    project     = Join-Path (Get-Location).Path '.agents\skills\windows-pc-doctor'
+    antigravity = Join-Path $env:USERPROFILE '.gemini\config\skills'
+    claude      = Join-Path $env:USERPROFILE '.claude\skills'
+    cursor      = Join-Path $env:USERPROFILE '.cursor\skills'
+    codex       = Join-Path $env:USERPROFILE '.agents\skills'
+    project     = Join-Path (Get-Location).Path '.agents\skills'
 }
 
 $selected = @()
@@ -46,14 +47,16 @@ switch ($Target) {
     }
 }
 
-Write-Host "Installing Windows PC Doctor Skill..." -ForegroundColor Cyan
+Write-Host "Installing Windows PC Doctor v2.0.0 ($($skillDirs.Count) skills)..." -ForegroundColor Cyan
 foreach ($key in $selected) {
-    $dest = $targetsMap[$key]
-    $parent = Split-Path -Parent $dest
-    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-    if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-    Copy-Item -Path $src -Destination $dest -Recurse -Force
-    Write-Host ("  [OK] {0,-12} -> {1}" -f $key, $dest) -ForegroundColor Green
+    $destBase = $targetsMap[$key]
+    if (-not (Test-Path $destBase)) { New-Item -ItemType Directory -Path $destBase -Force | Out-Null }
+    foreach ($sd in $skillDirs) {
+        $dest = Join-Path $destBase $sd.Name
+        if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+        Copy-Item -Path $sd.FullName -Destination $dest -Recurse -Force
+    }
+    Write-Host ("  [OK] {0,-12} -> {1} ({2} skills)" -f $key, $destBase, $skillDirs.Count) -ForegroundColor Green
 }
 
 Write-Host "`nDone! Restart or open your AI agent and ask: 'Run a full Windows PC Doctor audit on my PC.'" -ForegroundColor Green

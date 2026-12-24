@@ -1,0 +1,148 @@
+<#
+.SYNOPSIS
+    Independent Skill 2 - Strictly Read-Only Disk Space Audit (Structured JSON).
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputPath = (Join-Path $PSScriptRoot '..\..\reports\disk-space-audit.json'),
+    [switch]$DeepScan
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$os = Get-CimInstance Win32_OperatingSystem
+
+$toolsUsed = @()
+$findings = @()
+$limitations = @()
+$skippedAdmin = @()
+
+# 1. Volume inventory with bus type (NVMe / SATA / USB)
+$volumes = @()
+Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | Sort-Object DriveLetter | ForEach-Object {
+    $dl = [string]$_.DriveLetter
+    $part = Get-Partition -DriveLetter $dl -ErrorAction SilentlyContinue
+    $disk = if ($part) { Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue } else { $null }
+    $bus = if ($disk) { [string]$disk.BusType } else { 'Unknown' }
+    $sizeGB = [math]::Round($_.Size / 1GB, 2)
+    $freeGB = [math]::Round($_.SizeRemaining / 1GB, 2)
+    $freePct = if ($_.Size -gt 0) { [math]::Round(($_.SizeRemaining / $_.Size) * 100, 1) } else { 0 }
+    $volumes += [ordered]@{
+        drive = "${dl}:"
+        label = [string]$_.FileSystemLabel
+        filesystem = [string]$_.FileSystem
+        bus_type = $bus
+        size_gb = $sizeGB
+        free_gb = $freeGB
+        free_pct = $freePct
+    }
+    if ($dl -eq 'C' -and ($freeGB -lt 20 -or $freePct -lt 10)) {
+        $sev = if ($freeGB -lt 12 -or $freePct -lt 5) { 'high' } else { 'medium' }
+        $findings += [ordered]@{
+            id = 'DISK-001'; severity = $sev; category = 'system-volume-pressure'
+            title = "System drive C: has low free space ($freeGB GB / $freePct%)"
+            evidence = "C: free=$freeGB GB of $sizeGB GB ($freePct%, bus=$bus)"
+            impact = 'Low C: headroom degrades SSD wear leveling, Windows Update staging, and pagefile expansion.'
+            signals = @('low_c_space')
+        }
+    } elseif ($dl -ne 'C' -and ($freePct -lt 5 -or $freeGB -lt 5)) {
+        $findings += [ordered]@{
+            id = "DISK-LOW-$dl"; severity = 'medium'; category = 'volume-pressure'
+            title = "Volume ${dl}: ($bus) is nearly full ($freeGB GB / $freePct%)"
+            evidence = "${dl}: free=$freeGB GB of $sizeGB GB ($freePct%, bus=$bus)"
+            impact = 'Severely full NTFS volumes suffer fragmentation and app/game write failures.'
+            signals = @('low_secondary_volume', $(if ($bus -eq 'USB') { 'low_usb_volume' } else { 'low_internal_volume' }))
+        }
+    }
+}
+
+$toolsUsed += [ordered]@{
+    name = 'Windows Storage Cmdlets (Get-Volume/Get-Disk)'
+    source = 'Native Windows'; available = $true; version = $os.BuildNumber
+    command_executed = 'Get-Volume; Get-Partition; Get-Disk'
+}
+
+# 2. Targeted lightweight cache measurements (zero full-disk crawl in light mode)
+function Get-FolderSizeMB([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    return [math]::Round(($sum / 1MB), 1)
+}
+
+$userTempMB   = Get-FolderSizeMB "$env:LOCALAPPDATA\Temp"
+$crashDumpsMB = Get-FolderSizeMB "$env:LOCALAPPDATA\CrashDumps"
+$winTempMB    = Get-FolderSizeMB 'C:\Windows\Temp'
+$swDistMB     = Get-FolderSizeMB 'C:\Windows\SoftwareDistribution\Download'
+
+if ($crashDumpsMB -ge 500) {
+    $findings += [ordered]@{
+        id = 'DISK-002'; severity = 'low'; category = 'reclaimable-dumps'
+        title = "CrashDumps folder holds $crashDumpsMB MB of old dump files"
+        evidence = "Path=$env:LOCALAPPDATA\CrashDumps; Size=${crashDumpsMB} MB"
+        impact = 'Consumes C: space after crashes; safe to clean once root cause is recorded.'
+        signals = @('large_crash_dumps')
+    }
+}
+if ($userTempMB -ge 1024) {
+    $findings += [ordered]@{
+        id = 'DISK-003'; severity = 'low'; category = 'reclaimable-temp'
+        title = "User Temp folder holds $userTempMB MB"
+        evidence = "Path=$env:LOCALAPPDATA\Temp; Size=${userTempMB} MB"
+        impact = 'Accumulated temporary files (>3 days old) can be safely pruned.'
+        signals = @('large_user_temp')
+    }
+}
+
+# 3. Optional DeepScan tool checks (gdu / czkawka_cli)
+foreach ($optTool in @(
+    @{ Name = 'gdu'; Source = 'dundee/gdu' },
+    @{ Name = 'czkawka_cli'; Source = 'qarmin/czkawka' }
+)) {
+    $cmd = Get-Command $optTool.Name -ErrorAction SilentlyContinue
+    $toolsUsed += [ordered]@{
+        name = $optTool.Name; source = $optTool.Source; available = [bool]$cmd
+        version = ''
+        command_executed = if ($DeepScan -and $cmd) { 'available for opt-in deep scan' } else { 'skipped in light mode (opt-in -DeepScan only)' }
+    }
+}
+if (-not $DeepScan) {
+    $limitations += 'Light mode avoids full-disk recursive crawls to keep I/O low; pass -DeepScan for duplicate/tree analysis.'
+}
+if (-not $isAdmin) {
+    $skippedAdmin += 'C:\Windows\Temp full read access & fsutil dirty query on system volume C:'
+}
+
+$status = 'healthy'
+if (@($findings | Where-Object { $_.severity -eq 'critical' }).Count -gt 0) { $status = 'critical' }
+elseif (@($findings | Where-Object { $_.severity -in @('high','medium') }).Count -gt 0) { $status = 'warning' }
+elseif ($findings.Count -gt 0) { $status = 'info' }
+
+$cVol = $volumes | Where-Object { $_.drive -eq 'C:' } | Select-Object -First 1
+$payload = [ordered]@{
+    module = 'disk-space-audit'
+    schema_version = '1.0.0'
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+    host = [ordered]@{ os = $os.Caption; os_build = [string]$os.BuildNumber; is_admin = $isAdmin }
+    mode = if ($DeepScan) { 'read-only-deep' } else { 'read-only-light' }
+    tools_used = $toolsUsed
+    permissions = [ordered]@{ ran_elevated = $isAdmin; elevated_only_checks_skipped = $skippedAdmin }
+    status = $status
+    metrics = [ordered]@{
+        c_free_gb = if ($cVol) { $cVol.free_gb } else { $null }
+        c_free_pct = if ($cVol) { $cVol.free_pct } else { $null }
+        volumes = $volumes
+        reclaimable_candidates_mb = [ordered]@{
+            user_temp_mb = $userTempMB
+            crash_dumps_mb = $crashDumpsMB
+            windows_temp_mb = $winTempMB
+            software_distribution_download_mb = $swDistMB
+        }
+    }
+    findings = $findings
+    limitations = $limitations
+}
+
+$outDir = Split-Path -Parent $OutputPath
+if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+[IO.File]::WriteAllText($OutputPath, ($payload | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+Write-Output $OutputPath

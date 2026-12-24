@@ -1,0 +1,133 @@
+<#
+.SYNOPSIS
+    Independent Skill 6 - Strictly Read-Only Hardware Health Audit (Structured JSON).
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputPath = (Join-Path $PSScriptRoot '..\..\reports\hardware-health-audit.json')
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$os = Get-CimInstance Win32_OperatingSystem
+
+$toolsUsed = @()
+$findings = @()
+$limitations = @()
+$skippedAdmin = @()
+
+# 1. Physical Disks + Reliability Counters (if permitted)
+$disks = @()
+$hasUsbDisk = $false
+Get-PhysicalDisk | ForEach-Object {
+    $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    $bus = [string]$_.BusType
+    if ($bus -eq 'USB') { $hasUsbDisk = $true }
+    $dObj = [ordered]@{
+        friendly_name = [string]$_.FriendlyName
+        bus_type = $bus
+        media_type = [string]$_.MediaType
+        size_gb = [math]::Round($_.Size / 1GB, 0)
+        health_status = [string]$_.HealthStatus
+        operational_status = [string]$_.OperationalStatus
+        temperature_c = if ($rel -and $rel.Temperature -gt 0) { $rel.Temperature } else { $null }
+        wear_pct = if ($rel -and $null -ne $rel.Wear) { $rel.Wear } else { $null }
+        read_errors_uncorrected = if ($rel) { $rel.ReadErrorsUncorrected } else { $null }
+        write_errors_uncorrected = if ($rel) { $rel.WriteErrorsUncorrected } else { $null }
+    }
+    $disks += $dObj
+    if ($dObj.health_status -ne 'Healthy') {
+        $findings += [ordered]@{
+            id = 'HW-001'; severity = 'critical'; category = 'disk-smart-health'
+            title = "Physical disk '$($dObj.friendly_name)' reports $($dObj.health_status)"
+            evidence = "HealthStatus=$($dObj.health_status); OperationalStatus=$($dObj.operational_status)"
+            impact = 'Imminent drive failure risk; back up data immediately.'
+            signals = @('disk_unhealthy')
+        }
+    }
+    if ($null -ne $dObj.wear_pct -and $dObj.wear_pct -ge 80) {
+        $findings += [ordered]@{
+            id = 'HW-002'; severity = 'medium'; category = 'ssd-wear'
+            title = "SSD '$($dObj.friendly_name)' wear level is $($dObj.wear_pct)%"
+            evidence = "StorageReliabilityCounter.Wear=$($dObj.wear_pct)%"
+            impact = 'SSD is approaching rated endurance; maintain regular backups.'
+            signals = @('high_ssd_wear')
+        }
+    }
+}
+
+$toolsUsed += [ordered]@{
+    name = 'Windows Storage SMART (Get-PhysicalDisk)'; source = 'Native Windows'; available = $true
+    version = $os.BuildNumber; command_executed = 'Get-PhysicalDisk | Get-StorageReliabilityCounter'
+}
+
+# 2. GPU Inventory
+$gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
+    [ordered]@{
+        name = [string]$_.Name
+        driver_version = [string]$_.DriverVersion
+        driver_date = if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { $null }
+        status = [string]$_.Status
+    }
+})
+$hasDiscreteGpu = (@($gpus | Where-Object { $_.name -match 'NVIDIA|RTX|GTX|Radeon RX' }).Count -gt 0)
+
+# 3. Battery Status (laptops)
+$bats = @(Get-CimInstance Win32_Battery | ForEach-Object {
+    [ordered]@{
+        name = [string]$_.Name
+        status = [string]$_.Status
+        charge_pct = $_.EstimatedChargeRemaining
+        on_ac_power = ($_.BatteryStatus -in @(2,6,7,8,9))
+    }
+})
+
+# 4. Optional smartctl probe (never auto-installed)
+$smart = Get-Command smartctl -ErrorAction SilentlyContinue
+if ($smart) {
+    $sVer = ((& smartctl --version 2>&1) | Select-Object -First 1)
+    $toolsUsed += [ordered]@{
+        name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $true
+        version = [string]$sVer; command_executed = if ($isAdmin) { 'smartctl --scan -j' } else { 'requires Admin on Windows' }
+    }
+    if (-not $isAdmin) { $skippedAdmin += 'smartctl raw SMART attribute query (requires Administrator on Windows)' }
+} else {
+    $toolsUsed += [ordered]@{
+        name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $false
+        version = ''; command_executed = 'not installed (native Get-PhysicalDisk fallback used)'
+    }
+    $limitations += 'Optional smartctl (smartmontools) not installed; used native Get-PhysicalDisk.'
+}
+if (-not $isAdmin) {
+    $skippedAdmin += 'Full SMART wear/temperature counters via Get-StorageReliabilityCounter may require Administrator'
+}
+
+$status = 'healthy'
+if (@($findings | Where-Object { $_.severity -eq 'critical' }).Count -gt 0) { $status = 'critical' }
+elseif (@($findings | Where-Object { $_.severity -in @('high','medium') }).Count -gt 0) { $status = 'warning' }
+elseif ($findings.Count -gt 0) { $status = 'info' }
+
+$payload = [ordered]@{
+    module = 'hardware-health-audit'
+    schema_version = '1.0.0'
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+    host = [ordered]@{ os = $os.Caption; os_build = [string]$os.BuildNumber; is_admin = $isAdmin }
+    mode = 'read-only-light'
+    tools_used = $toolsUsed
+    permissions = [ordered]@{ ran_elevated = $isAdmin; elevated_only_checks_skipped = $skippedAdmin }
+    status = $status
+    metrics = [ordered]@{
+        physical_disks = $disks
+        has_external_usb_disk = $hasUsbDisk
+        gpus = $gpus
+        has_discrete_gpu = $hasDiscreteGpu
+        batteries = $bats
+    }
+    findings = $findings
+    limitations = $limitations
+}
+
+$outDir = Split-Path -Parent $OutputPath
+if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+[IO.File]::WriteAllText($OutputPath, ($payload | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+Write-Output $OutputPath

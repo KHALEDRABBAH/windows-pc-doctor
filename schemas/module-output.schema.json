@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pc-health-diagnostic-agent.local/schemas/module-output.schema.json",
+  "title": "PC Health Diagnostic Module Output",
+  "description": "Unified read-only structured JSON contract produced by each of the 6 independent diagnostic skills.",
+  "type": "object",
+  "required": [
+    "module",
+    "schema_version",
+    "timestamp_utc",
+    "host",
+    "mode",
+    "tools_used",
+    "permissions",
+    "status",
+    "metrics",
+    "findings",
+    "limitations"
+  ],
+  "properties": {
+    "module": {
+      "type": "string",
+      "enum": [
+        "security-audit",
+        "disk-space-audit",
+        "performance-audit",
+        "ram-audit",
+        "software-updates-audit",
+        "hardware-health-audit"
+      ]
+    },
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "timestamp_utc": { "type": "string", "format": "date-time" },
+    "host": {
+      "type": "object",
+      "required": ["os", "os_build", "is_admin"],
+      "properties": {
+        "os": { "type": "string" },
+        "os_build": { "type": "string" },
+        "is_admin": { "type": "boolean" }
+      }
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["read-only-light", "read-only-deep"]
+    },
+    "tools_used": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "source", "available", "command_executed"],
+        "properties": {
+          "name": { "type": "string" },
+          "source": { "type": "string" },
+          "available": { "type": "boolean" },
+          "version": { "type": "string" },
+          "command_executed": { "type": "string" }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "required": ["ran_elevated", "elevated_only_checks_skipped"],
+      "properties": {
+        "ran_elevated": { "type": "boolean" },
+        "elevated_only_checks_skipped": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": ["healthy", "info", "warning", "critical"]
+    },
+    "metrics": { "type": "object" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "category", "title", "evidence", "impact"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+          "category": { "type": "string" },
+          "title": { "type": "string" },
+          "evidence": { "type": "string" },
+          "impact": { "type": "string" },
+          "signals": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

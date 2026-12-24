@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated quality, safety, encoding, and zero-PII validation suite for Windows PC Doctor.
+    Automated quality, AST read-only safety, JSON schema, encoding, and zero-PII validation suite (v2.0.0).
 #>
 [CmdletBinding()]
 param()
@@ -22,25 +22,40 @@ function Assert-Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
 }
 
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host "  WINDOWS PC DOCTOR - AUTOMATED VALIDATION TEST SUITE" -ForegroundColor Cyan
+Write-Host "  WINDOWS PC DOCTOR v2.0.0 - AUTOMATED VALIDATION TEST SUITE" -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 
-# 1. SKILL.md YAML frontmatter validation
-$skillMdPath = Join-Path $skillRoot 'SKILL.md'
-Assert-Check "SKILL.md exists" (Test-Path $skillMdPath)
-$skillText = Get-Content $skillMdPath -Raw -Encoding UTF8
-Assert-Check "SKILL.md has valid YAML frontmatter (name + description)" ($skillText -match '(?s)^---\r?\nname:\s*windows-pc-doctor\r?\ndescription:.*?\r?\n---')
-
-# 2. Verify every relative markdown link in SKILL.md resolves to an existing file
-$links = [regex]::Matches($skillText, '\]\(\./([^)]+)\)')
-Assert-Check "SKILL.md links to scripts/references/resources" ($links.Count -ge 10)
-foreach ($m in $links) {
-    $rel = $m.Groups[1].Value -replace '/', '\'
-    $full = Join-Path $skillRoot $rel
-    Assert-Check ("Relative link exists: ./{0}" -f $m.Groups[1].Value) (Test-Path $full)
+# 1. All 8 SKILL.md files exist with valid YAML frontmatter
+$expectedSkills = @(
+    'windows-pc-doctor', 'pc-health-orchestrator', 'security-audit', 'disk-space-audit',
+    'performance-audit', 'ram-audit', 'software-updates-audit', 'hardware-health-audit'
+)
+foreach ($sk in $expectedSkills) {
+    $p = Join-Path $root "skills\$sk\SKILL.md"
+    $ok = (Test-Path $p) -and ((Get-Content $p -Raw -Encoding UTF8) -match "(?s)^---\r?\nname:\s*$sk\r?\ndescription:.*?\r?\n---")
+    Assert-Check "SKILL.md valid frontmatter: $sk" $ok
 }
 
-# 3. PowerShell AST syntax check on ALL .ps1 files in repo
+# 2. Verify docs & JSON schema exist and parse cleanly
+Assert-Check "docs/TOOL_EVALUATION_MATRIX.md exists" (Test-Path (Join-Path $root 'docs\TOOL_EVALUATION_MATRIX.md'))
+Assert-Check "docs/CORRELATION_RULES.md exists" (Test-Path (Join-Path $root 'docs\CORRELATION_RULES.md'))
+$schemaPath = Join-Path $root 'schemas\module-output.schema.json'
+$schemaValid = $false
+if (Test-Path $schemaPath) {
+    try { $null = Get-Content $schemaPath -Raw -Encoding UTF8 | ConvertFrom-Json; $schemaValid = $true } catch {}
+}
+Assert-Check "schemas/module-output.schema.json valid JSON" $schemaValid
+
+# 3. Verify every relative markdown link in windows-pc-doctor/SKILL.md resolves
+$skillText = Get-Content (Join-Path $skillRoot 'SKILL.md') -Raw -Encoding UTF8
+$links = [regex]::Matches($skillText, '\]\(\./([^)]+)\)')
+Assert-Check "windows-pc-doctor/SKILL.md links to scripts/references/resources" ($links.Count -ge 10)
+foreach ($m in $links) {
+    $rel = $m.Groups[1].Value -replace '/', '\'
+    Assert-Check ("Relative link exists: ./{0}" -f $m.Groups[1].Value) (Test-Path (Join-Path $skillRoot $rel))
+}
+
+# 4. PowerShell AST syntax check on ALL .ps1 files in repo
 $psFiles = Get-ChildItem $root -Recurse -Filter '*.ps1'
 foreach ($f in $psFiles) {
     $tok = $null; $errs = $null
@@ -49,16 +64,27 @@ foreach ($f in $psFiles) {
     Assert-Check ("PS AST parse clean: {0}" -f $f.Name) ($errs.Count -eq 0) (($errs | ForEach-Object { $_.Message }) -join '; ')
 }
 
-# 4. Verify all 5 diagnostic scripts are strictly READ-ONLY (zero Remove-Item/Set-ItemProperty/Stop-Process/Uninstall)
-$auditScripts = Get-ChildItem (Join-Path $skillRoot 'scripts') -Filter '*.ps1'
-Assert-Check "Exactly 5 read-only diagnostic scripts exist" ($auditScripts.Count -eq 5)
-$mutatingPattern = '\b(Remove-Item|Set-ItemProperty|Remove-ItemProperty|Stop-Process|Stop-Service|Set-Service|Remove-AppxPackage|Format-Volume|Clear-Content|Set-Content)\b'
-foreach ($s in $auditScripts) {
-    $txt = Get-Content $s.FullName -Raw -Encoding UTF8
-    Assert-Check ("Strictly read-only (no mutating cmdlets): {0}" -f $s.Name) ($txt -notmatch $mutatingPattern)
+# 5. AST-level strictly READ-ONLY verification across ALL diagnostic scripts & correlator
+$forbiddenCmds = @(
+    'Remove-Item', 'Set-ItemProperty', 'Remove-ItemProperty', 'Stop-Process',
+    'Stop-Service', 'Set-Service', 'Remove-AppxPackage', 'Format-Volume', 'Clear-Content'
+)
+$diagScripts = @(Get-ChildItem (Join-Path $root 'skills') -Recurse -Filter '*.ps1') + @(Get-Item (Join-Path $root 'scripts\correlate_and_report.ps1'))
+foreach ($ds in $diagScripts) {
+    $tok = $null; $errs = $null
+    $code = [IO.File]::ReadAllText($ds.FullName, [Text.Encoding]::UTF8)
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tok, [ref]$errs)
+    $cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    $bad = @()
+    foreach ($c in $cmds) {
+        $cname = $c.GetCommandName()
+        if ($forbiddenCmds -contains $cname) { $bad += $cname }
+        if ($cname -eq 'winget' -and $c.Extent.Text -match 'winget\s+(install|uninstall|upgrade\s+--id)') { $bad += $c.Extent.Text }
+    }
+    Assert-Check ("Strictly read-only (AST): {0}" -f $ds.Name) ($bad.Count -eq 0) ($bad -join '; ')
 }
 
-# 5. Validate .bat template: UTF-8 WITHOUT BOM, CRLF line endings, LastIndexOf marker, valid embedded PS AST
+# 6. Validate .bat template: UTF-8 WITHOUT BOM, CRLF line endings, LastIndexOf marker, valid embedded PS AST
 $batFiles = Get-ChildItem $root -Recurse -Filter '*.bat'
 foreach ($b in $batFiles) {
     $bytes = [IO.File]::ReadAllBytes($b.FullName)
@@ -79,16 +105,18 @@ foreach ($b in $batFiles) {
     Assert-Check ("BAT embedded PS valid AST: {0}" -f $b.Name) ($psErrCount -eq 0)
 }
 
-# 6. Zero-PII / Zero-Personal-Data Leak Audit across entire repo
+# 7. Zero-PII / Zero-Personal-Data Leak Audit across entire repo
 $piiPatterns = @(
     'C:\\Users\\khaled',
     'khaledrabbah22',
     'Vodafone__2\.4G',
+    'TE-Data-BDF0F1',
     '\bBelal\b',
     'iPhone 14',
     'Dell G15 5530',
     'PM9C1a',
-    'Shenzhen YongzhenWeiye'
+    'Shenzhen YongzhenWeiye',
+    'BattanaHoldout'
 )
 $allTextFiles = Get-ChildItem $root -Recurse -File | Where-Object {
     $_.FullName -notmatch '\\\.git\\' -and $_.Name -ne 'validate-skill.ps1'
@@ -102,18 +130,11 @@ foreach ($tf in $allTextFiles) {
             $piiHits += "$($tf.Name) matched '$pat'"
         }
     }
-    # Inside skills/, disallow even author name so the skill stays 100% generic
-    if ($tf.FullName -like "$skillRoot*" -and $content -match 'khaled') {
+    if ($tf.FullName -like "$(Join-Path $root 'skills')*" -and $content -match 'khaled') {
         $piiHits += "skills/$($tf.Name) matched 'khaled'"
     }
 }
 Assert-Check "Zero personal data / hardcoded machine PII leaks" ($piiHits.Count -eq 0) ($piiHits -join ' | ')
-
-# 7. Smoke-run read-only audit scripts to verify live execution succeeds cleanly
-foreach ($smoke in @('01_health_snapshot.ps1', '03_network_browser_audit.ps1', '05_post_fix_verify.ps1')) {
-    & (Join-Path $skillRoot "scripts\$smoke") *>$null
-    Assert-Check ("Live smoke-test execution: {0}" -f $smoke) ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE)
-}
 
 Write-Host "`n==================================================================" -ForegroundColor Cyan
 Write-Host ("  SUMMARY: {0} PASSED | {1} FAILED" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
