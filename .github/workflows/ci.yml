@@ -1,0 +1,19 @@
+name: Windows PC Doctor CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    name: AST Safety, Schema, Fixtures & Zero-PII Validation
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run full validation & regression test suite
+        shell: powershell
+        run: .\tests\validate-skill.ps1

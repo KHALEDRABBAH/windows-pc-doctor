@@ -1,16 +1,23 @@
-# Cross-Module Root-Cause Correlation Rules
+# Cross-Module Root-Cause Correlation Rules (`v2.1.0`)
 
-Isolated metrics often mislead (e.g., "RAM is 80% used" is NOT a problem by itself; "Free RAM = better" is a myth). The **PC Health Orchestrator** correlates signals across all 6 JSON module outputs to detect true root causes before proposing any remediation.
+Isolated metrics often mislead (e.g., "RAM is 80% used" is NOT a problem by itself; "Free RAM = better" is a myth). Equally dangerous is **over-correlating** two unrelated symptoms into a fake root cause.
+
+## Core Correlation Principles
+1. **Worst-Case Overall Status (P0 Safety):** `overall_status` is ALWAYS the worst severity across **all 6 module statuses, all standalone findings, and all correlations**. A disabled Windows Defender (`SEC-001`) or unhealthy disk (`HW-001`) ALWAYS yields `overall_status = critical`, even if 0 correlation rules match.
+2. **Explicit Confidence Levels:** Every correlated finding declares `confidence`:
+   - `confirmed`: Direct causal evidence links the modules.
+   - `likely`: Strong multi-signal alignment; verify before hardware/config action.
+   - `inconclusive`: Symptoms exist, but evidence is insufficient to assign a single root cause (never invent one!).
 
 ---
 
 ## Implemented Correlation Rules
 
-| Rule ID | Correlated Modules | Trigger Condition | True Root Cause Identified | Why Isolated Metrics Miss It |
-| :--- | :--- | :--- | :--- | :--- |
-| **CORR-001** | `ram-audit` + `disk-space-audit` + `performance-audit` | Pagefile configured on a USB drive OR (`Commit % >= 75%` + `C:` free `< 20 GB`) + `Event 2004 (OOM)` | **Virtual Memory / Commit Ceiling Exhaustion** | RAM alone looks "normal" when cached; Disk alone just looks "low"; together they prove Windows cannot expand commit space. |
-| **CORR-002** | `hardware-health-audit` + `disk-space-audit` + `performance-audit` | External USB disk present + (`Event 51/129/153 > 0`) + USB volume free space `< 5%` or `USB Selective Suspend` enabled | **External USB Bus / Storage Instability** | App crashes (`0xc0000005` / `0xc0000006`) look like software bugs until correlated with `UASPStor 129` / `Disk 153` resets on the USB drive! |
-| **CORR-003** | `performance-audit` + `hardware-health-audit` | (`WHEA-17 mid-session > 0` OR `WER 0x141/0x193 >= 10`) + discrete GPU present | **GPU / PCIe Watchdog & VRAM Pressure** | Distinguishes benign cold-boot `WHEA-17` ticks (`<=45s`) from active mid-session PCIe ASPM faults or GPU hardware timeouts (`0x141` / `0x193`). |
-| **CORR-004** | `disk-space-audit` + `performance-audit` | `C:` free `< 15%` (or `< 20 GB`) + (`CrashDumps >= 500 MB` OR `Temp >= 1 GB`) | **Crash-Induced Disk Exhaustion Loop** | Repeated app crashes dump gigabytes into `%LOCALAPPDATA%\CrashDumps`, shrinking `C:` and worsening virtual memory/SSD write amplification. |
-| **CORR-005** | `security-audit` + `software-updates-audit` | Outdated Defender signatures (`> 7 days`) OR unsigned/hash-mismatched startup binary + pending `winget` upgrades | **Patch & Integrity Drift** | Connects a `HashMismatch` or stale AV signature directly to actionable, official vendor updates/repairs rather than blind deletion. |
-| **CORR-006** | `ram-audit` + `performance-audit` | Single-Channel RAM (`1 DIMM` populated) + `RAM used >= 75%` + heavy multitasking (`>= 5` browser/IDE suites > 300 MB) | **Single-Channel Memory Bandwidth & Capacity Bottleneck** | Prevents fake "RAM cleaner" recommendations; explains that real relief comes from closing unused browser profiles or adding a matching second DIMM. |
+| Rule ID | Correlated Modules | Strict Trigger Condition | Confidence & Behavior |
+| :--- | :--- | :--- | :--- |
+| **CORR-001** | `ram-audit` + `disk-space-audit` + `performance-audit` | `usb_pagefile_trap` OR `active_pagefiles == 0` OR (`oom_2004 > 0` AND (`commit_pct >= 75%` OR `c_free_gb < 15`)) | `confirmed` when pagefile/commit failure is proven; `inconclusive` if only historical `oom_2004` exists while current pagefile/commit is healthy. |
+| **CORR-002** | `hardware-health-audit` + `disk-space-audit` + `performance-audit` | `has_external_usb_disk` AND `usb_attributed_disk_events > 0` (`UASPStor`/`USBSTOR`/USB disk number match) | `confirmed` only when Event Log events actually map to a USB disk; `inconclusive` if Disk `51/129/153` occurred without USB attribution. |
+| **CORR-003** | `performance-audit` + `hardware-health-audit` | `has_discrete_gpu` AND (`whea_17_mid_session > 0` strictly `>= last_boot` and `> last_boot + 45s` OR `WER 0x193 + 0x141 >= 10`) | Separates benign cold-boot `WHEA-17` ticks (`<=45s`) and ignores prior-boot sessions. |
+| **CORR-004** | `disk-space-audit` + `ram-audit` | `c_free_gb < 20` OR `c_free_pct < 10` | Distinguishes **Crash/Temp-Induced Pressure** (`CrashDumps >= 500 MB` or `Temp >= 1024 MB`) from general data growth; only suggests archiving to a secondary internal drive if one with `>= 20 GB` free is actually detected! |
+| **CORR-005** | `security-audit` + `software-updates-audit` | A `HashMismatch` startup binary's product/company/name token **directly matches** a pending `winget` package | Zero false linking! Unrelated `HashMismatch` and unrelated `winget` updates remain separate findings. |
+| **CORR-006** | `ram-audit` + `performance-audit` | `channel_mode == "single_channel_likely"` (1 DIMM in `>= 2` SMBIOS slots, non-soldered) AND `used_ram_pct >= 75%` AND `heavy_memory_suites_count >= 5` (`>= 300 MB` each) | Never guesses single-channel on soldered/LPDDR or single-slot systems (`channel_mode = "unknown"`). |

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Independent Skill 4 - Strictly Read-Only RAM & Virtual Memory Audit (Structured JSON).
+    Independent Skill 4 - Strictly Read-Only RAM & Virtual Memory Audit (Structured JSON, v2.1.0).
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +17,7 @@ $findings = @()
 $limitations = @()
 $skippedAdmin = @()
 
-# 1. Primary psutil memory telemetry (if Python + psutil installed)
+# 1. Primary psutil memory telemetry
 $psutilMem = $null
 if (Get-Command python -ErrorAction SilentlyContinue) {
     $pyCode = "import psutil, json; vm=psutil.virtual_memory(); sm=psutil.swap_memory(); print(json.dumps({'version':psutil.__version__,'total_gb':round(vm.total/1073741824,2),'available_gb':round(vm.available/1073741824,2),'used_gb':round(vm.used/1073741824,2),'percent':vm.percent,'swap_total_gb':round(sm.total/1073741824,2),'swap_used_gb':round(sm.used/1073741824,2),'swap_percent':sm.percent}))"
@@ -31,7 +31,7 @@ if (Get-Command python -ErrorAction SilentlyContinue) {
     }
 }
 
-# 2. Windows CIM Commit Charge, DIMMs & Pagefile Truth Check
+# 2. Windows CIM Commit Charge, DIMMs, MemoryArray Slots & Channel Mode (honest 3-state detection!)
 $totalRamGB    = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
 $availRamGB    = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
 $usedRamPct    = [math]::Round((1 - ($os.FreePhysicalMemory / $os.TotalVisibleMemorySize)) * 100, 1)
@@ -39,14 +39,31 @@ $commitLimitGB = [math]::Round($os.TotalVirtualMemorySize / 1MB, 2)
 $commitUsedGB  = [math]::Round(($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB, 2)
 $commitPct     = if ($commitLimitGB -gt 0) { [math]::Round(($commitUsedGB / $commitLimitGB) * 100, 1) } else { 0 }
 
+$memArray = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
+$totalSlots = if ($memArray -and $memArray.MemoryDevices) { [int]$memArray.MemoryDevices } else { 0 }
+
 $dimms = @(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
     [ordered]@{
         slot = [string]$_.DeviceLocator
+        bank = [string]$_.BankLabel
+        form_factor = $_.FormFactor
         capacity_gb = [math]::Round($_.Capacity / 1GB, 1)
         speed_mhz = $_.Speed
         manufacturer = [string]$_.Manufacturer
     }
 })
+
+# Honest channel topology classification: dual_or_multi_channel_confirmed / single_channel_likely / unknown
+# FormFactor 12 = SODIMM, 8 = DIMM; soldered/LPDDR or single-slot boards should report 'unknown'
+$channelMode = 'unknown'
+if ($dimms.Count -ge 2) {
+    $channelMode = 'dual_or_multi_channel_likely'
+} elseif ($dimms.Count -eq 1 -and $totalSlots -ge 2 -and $dimms[0].form_factor -in @(8, 12)) {
+    $channelMode = 'single_channel_likely'
+} else {
+    $channelMode = 'unknown'
+    $limitations += 'Exact RAM channel mode cannot be confirmed from SMBIOS alone (e.g., soldered/LPDDR or unreported slot count).'
+}
 
 $regPF = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name PagingFiles -ErrorAction SilentlyContinue).PagingFiles)
 $activePF = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object {
@@ -58,7 +75,7 @@ $activePF = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object {
     }
 })
 
-# Detect USB pagefile misconfiguration
+# Detect USB pagefile trap
 $usbDrives = @()
 Get-Partition | ForEach-Object {
     if ($_.DriveLetter) {
@@ -83,10 +100,11 @@ $topSuites = @(Get-Process | Group-Object ProcessName | ForEach-Object {
         ram_mb = [math]::Round((($_.Group | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
     }
 } | Sort-Object { $_.ram_mb } -Descending | Select-Object -First 10)
+$heavySuitesCount = @($topSuites | Where-Object { $_.ram_mb -ge 300 }).Count
 
 $toolsUsed += [ordered]@{
     name = 'Windows CIM Memory & Pagefile'; source = 'Native Windows'; available = $true
-    version = $os.BuildNumber; command_executed = 'Win32_OperatingSystem; Win32_PhysicalMemory; Win32_PageFileUsage'
+    version = [string]$os.BuildNumber; command_executed = 'Win32_OperatingSystem; Win32_PhysicalMemory; Win32_PhysicalMemoryArray; Win32_PageFileUsage'
 }
 
 if ($usbPagefileTrap) {
@@ -116,20 +134,20 @@ if ($commitPct -ge 75) {
         signals = @('high_commit_charge')
     }
 }
-if ($dimms.Count -eq 1) {
+if ($channelMode -eq 'single_channel_likely') {
     $findings += [ordered]@{
         id = 'RAM-004'; severity = 'info'; category = 'hardware-topology'
-        title = "Single-Channel RAM configuration detected (1 x $($dimms[0].capacity_gb) GB)"
-        evidence = "Populated DIMM slots=1 ($($dimms[0].slot) @ $($dimms[0].speed_mhz) MHz)"
-        impact = 'Halves peak memory bandwidth compared to Dual-Channel; noticeable in CPU/iGPU workloads and modern games.'
+        title = "Single-Channel RAM likely (1 of $totalSlots slots populated: $($dimms[0].capacity_gb) GB)"
+        evidence = "Populated=$($dimms.Count)/$totalSlots ($($dimms[0].slot) @ $($dimms[0].speed_mhz) MHz, FormFactor=$($dimms[0].form_factor))"
+        impact = 'Single DIMM in a multi-slot board typically runs in single-channel mode (verify with CPU-Z before upgrading).'
         signals = @('single_channel_ram')
     }
 }
 if ($usedRamPct -ge 75) {
     $findings += [ordered]@{
         id = 'RAM-005'; severity = 'low'; category = 'ram-utilization'
-        title = "High current RAM utilization ($usedRamPct% — $availRamGB GB available)"
-        evidence = "Top suites: $(($topSuites | Select-Object -First 4 | ForEach-Object { "$($_.name)=$($_.ram_mb)MB" }) -join ', ')"
+        title = "High current RAM utilization ($usedRamPct% - $availRamGB GB available)"
+        evidence = "Heavy suites (>=300MB): $heavySuitesCount; Top: $(($topSuites | Select-Object -First 4 | ForEach-Object { "$($_.name)=$($_.ram_mb)MB" }) -join ', ')"
         impact = 'High working-set multitasking increases paging; close unused browser/IDE suites rather than using RAM cleaners.'
         signals = @('high_ram_usage')
     }
@@ -158,12 +176,15 @@ $payload = [ordered]@{
         commit_pct = $commitPct
         non_paged_pool_mb = $npMB
         dimm_count = $dimms.Count
+        total_ram_slots = $totalSlots
+        channel_mode = $channelMode
         dimms = $dimms
         automatic_managed_pagefile = [bool]$cs.AutomaticManagedPagefile
         registry_paging_files = $regPF
         active_pagefiles = $activePF
         usb_pagefile_trap = $usbPagefileTrap
         psutil_snapshot = $psutilMem
+        heavy_memory_suites_count = $heavySuitesCount
         top_memory_suites = $topSuites
     }
     findings = $findings

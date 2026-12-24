@@ -1,9 +1,12 @@
 <#
 .SYNOPSIS
-    One-click installer for the Windows PC Doctor v2.0.0 Modular AI Agent Skill Suite.
+    Safe Installer for Windows PC Doctor v2.1.0 (Timestamped Backups + Standalone Shared Runtime).
 .DESCRIPTION
-    Installs windows-pc-doctor, pc-health-orchestrator, and all 6 independent read-only
-    diagnostic skills into the selected AI coding agent skill directory.
+    1. Backs up any existing installed skill folders to <dest>\.backups\<timestamp>\ before updating.
+    2. Installs all 8 Agent Skills into the selected agent skill directory.
+    3. Installs a standalone Shared Runtime (%USERPROFILE%\.windows-pc-doctor-runtime) containing
+       scripts/correlate_and_report.ps1, schemas/, docs/, and skills/ so pc-health-orchestrator
+       works even without keeping the cloned repository folder.
 .EXAMPLE
     .\install.ps1
     .\install.ps1 -Target all
@@ -12,7 +15,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('auto', 'all', 'antigravity', 'claude', 'cursor', 'codex', 'project')]
-    [string]$Target = 'auto'
+    [string]$Target = 'auto',
+    [string]$RuntimeDir = (Join-Path $env:USERPROFILE '.windows-pc-doctor-runtime')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,16 +51,40 @@ switch ($Target) {
     }
 }
 
-Write-Host "Installing Windows PC Doctor v2.0.0 ($($skillDirs.Count) skills)..." -ForegroundColor Cyan
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+Write-Host "Installing Windows PC Doctor v2.1.0 ($($skillDirs.Count) skills + Shared Runtime)..." -ForegroundColor Cyan
+
+# 1. Install Standalone Shared Runtime (scripts, schemas, docs, skills)
+if (-not (Test-Path $RuntimeDir)) { New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null }
+foreach ($sub in @('scripts', 'schemas', 'docs', 'skills')) {
+    $srcSub = Join-Path $PSScriptRoot $sub
+    $dstSub = Join-Path $RuntimeDir $sub
+    if (Test-Path $srcSub) {
+        if (Test-Path $dstSub) { Remove-Item -LiteralPath $dstSub -Recurse -Force }
+        Copy-Item -Path $srcSub -Destination $dstSub -Recurse -Force
+    }
+}
+Write-Host ("  [OK] shared-runtime -> {0}" -f $RuntimeDir) -ForegroundColor Green
+
+# 2. Install Skills with Safe Timestamped Backups (never blind delete!)
 foreach ($key in $selected) {
     $destBase = $targetsMap[$key]
     if (-not (Test-Path $destBase)) { New-Item -ItemType Directory -Path $destBase -Force | Out-Null }
+    $backupRoot = Join-Path $destBase ".backups\$stamp"
+    $backedUp = 0
     foreach ($sd in $skillDirs) {
         $dest = Join-Path $destBase $sd.Name
-        if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+        if (Test-Path $dest) {
+            if (-not (Test-Path $backupRoot)) { New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null }
+            Move-Item -LiteralPath $dest -Destination (Join-Path $backupRoot $sd.Name) -Force
+            $backedUp++
+        }
         Copy-Item -Path $sd.FullName -Destination $dest -Recurse -Force
     }
-    Write-Host ("  [OK] {0,-12} -> {1} ({2} skills)" -f $key, $destBase, $skillDirs.Count) -ForegroundColor Green
+    $bkNote = if ($backedUp -gt 0) { " (backed up $backedUp previous skill(s) to .backups\$stamp)" } else { "" }
+    Write-Host ("  [OK] {0,-12} -> {1} ({2} skills){3}" -f $key, $destBase, $skillDirs.Count, $bkNote) -ForegroundColor Green
 }
 
-Write-Host "`nDone! Restart or open your AI agent and ask: 'Run a full Windows PC Doctor audit on my PC.'" -ForegroundColor Green
+Write-Host "`nDone! Run standalone orchestrator anytime:" -ForegroundColor Green
+Write-Host "  powershell -File `"$RuntimeDir\scripts\correlate_and_report.ps1`" -RunAllModules" -ForegroundColor DarkCyan

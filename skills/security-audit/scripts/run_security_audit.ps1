@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Independent Skill 1 - Strictly Read-Only Security Audit (Structured JSON).
+    Independent Skill 1 - Strictly Read-Only Security Audit (Structured JSON, v2.1.0).
 #>
 [CmdletBinding()]
 param(
@@ -70,7 +70,7 @@ $toolsUsed += [ordered]@{
     name = 'NetTCPIP (Get-NetTCPConnection)'
     source = 'Native Windows'
     available = $true
-    version = $os.BuildNumber
+    version = [string]$os.BuildNumber
     command_executed = 'Get-NetTCPConnection -State Listen'
 }
 
@@ -86,7 +86,7 @@ if ($nonStdPorts.Count -gt 0) {
     }
 }
 
-# 3. Startup Run keys signature & orphan inspection
+# 3. Startup Run keys signature & orphan inspection (with product metadata for accurate correlation)
 $runKeys = @(
     'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
@@ -103,11 +103,18 @@ foreach ($rk in $runKeys) {
         elseif ($val -match '^(\S+\.exe)') { $exe = $Matches[1] }
         $sigStatus = 'NotChecked'
         $exists = $null
+        $product = ''
+        $company = ''
         if ($exe) {
             $exists = Test-Path -LiteralPath $exe
             if ($exists) {
                 $sig = Get-AuthenticodeSignature -LiteralPath $exe
                 $sigStatus = [string]$sig.Status
+                $vi = (Get-Item -LiteralPath $exe -ErrorAction SilentlyContinue).VersionInfo
+                if ($vi) {
+                    $product = [string]$vi.ProductName
+                    $company = [string]$vi.CompanyName
+                }
             } else {
                 $sigStatus = 'OrphanTargetMissing'
             }
@@ -116,6 +123,8 @@ foreach ($rk in $runKeys) {
             hive = ($rk -replace ':.*','')
             name = $name
             exe = $exe
+            product = $product
+            company = $company
             exists = $exists
             signature_status = $sigStatus
         }
@@ -144,13 +153,19 @@ if ($orphans.Count -gt 0) {
     }
 }
 
-# 4. Optional osqueryi probe (never auto-installed)
+# 4. Real optional osqueryi execution (when installed; never auto-installed)
+$osqItems = @()
 $osq = Get-Command osqueryi -ErrorAction SilentlyContinue
 if ($osq) {
-    $osqVer = (& osqueryi --version 2>&1) -join ' '
+    $osqVer = ((& osqueryi --version 2>&1) -join ' ').Trim()
+    $osqSql = 'SELECT name, path, status FROM startup_items LIMIT 50;'
+    $osqRaw = (& osqueryi --json $osqSql 2>$null) -join "`n"
+    if ($LASTEXITCODE -eq 0 -and $osqRaw) {
+        try { $osqItems = @($osqRaw | ConvertFrom-Json) } catch {}
+    }
     $toolsUsed += [ordered]@{
         name = 'osqueryi'; source = 'osquery/osquery'; available = $true
-        version = $osqVer.Trim(); command_executed = 'osqueryi --version'
+        version = $osqVer; command_executed = "osqueryi --json `"$osqSql`""
     }
 } else {
     $toolsUsed += [ordered]@{
@@ -185,7 +200,9 @@ $payload = [ordered]@{
         non_windows_listening_ports = $nonStdPorts
         startup_run_entries_total = $startupEntries.Count
         startup_hash_mismatch_count = $hashMismatch.Count
+        startup_hash_mismatch_items = $hashMismatch
         startup_orphan_count = $orphans.Count
+        osquery_startup_items_count = $osqItems.Count
     }
     findings = $findings
     limitations = $limitations

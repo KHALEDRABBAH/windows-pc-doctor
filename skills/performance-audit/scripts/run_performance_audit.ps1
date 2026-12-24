@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Independent Skill 3 - Strictly Read-Only Performance & Reliability Audit (Structured JSON).
+    Independent Skill 3 - Strictly Read-Only Performance & Reliability Audit (Structured JSON, v2.1.0).
 #>
 [CmdletBinding()]
 param(
@@ -22,10 +22,9 @@ $skippedAdmin = @()
 
 # 1. Lightweight CPU sample via psutil (preferred) or CIM fallback
 $cpuPct = $null
-$topCpuProcs = @()
 $py = Get-Command python -ErrorAction SilentlyContinue
 if ($py) {
-    $pyCode = "import psutil, json; pct=psutil.cpu_percent(interval=0.5); procs=[]; [procs.append({'name':p.info['name'],'cpu_pct':round(p.info['cpu_percent'] or 0,1)}) for p in psutil.process_iter(['name','cpu_percent'])]; print(json.dumps({'version':psutil.__version__,'cpu_pct':pct,'boot_time':psutil.boot_time()}))"
+    $pyCode = "import psutil, json; pct=psutil.cpu_percent(interval=0.5); print(json.dumps({'version':psutil.__version__,'cpu_pct':pct}))"
     $pyOut = & python -c $pyCode 2>$null
     if ($LASTEXITCODE -eq 0 -and $pyOut) {
         $psData = $pyOut | ConvertFrom-Json
@@ -40,7 +39,7 @@ if ($null -eq $cpuPct) {
     $cpuPct = [double]$cpu.LoadPercentage
     $toolsUsed += [ordered]@{
         name = 'Win32_Processor'; source = 'Native Windows'; available = $true
-        version = $os.BuildNumber; command_executed = 'Get-CimInstance Win32_Processor'
+        version = [string]$os.BuildNumber; command_executed = 'Get-CimInstance Win32_Processor'
     }
 }
 
@@ -55,10 +54,12 @@ $gm   = (Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar' -Name AutoGameModeE
 
 $toolsUsed += [ordered]@{
     name = 'powercfg & Event Logs'; source = 'Native Windows'; available = $true
-    version = $os.BuildNumber; command_executed = "powercfg /query; Get-WinEvent (last ${Days}d)"
+    version = [string]$os.BuildNumber; command_executed = "powercfg /query; Get-WinEvent (last ${Days}d)"
 }
 
-# 3. Reliability Event Logs (last N days)
+# 3. Reliability Event Logs (with accurate current-boot WHEA-17 filtering & USB disk attribution!)
+$usbDiskNums = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object { [int]$_.Number })
+
 $sysEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(17,41,51,129,153,1001,2004,4101); StartTime = $since } -ErrorAction SilentlyContinue)
 $evOom     = @($sysEvents | Where-Object { $_.Id -eq 2004 }).Count
 $evBsod    = @($sysEvents | Where-Object { $_.Id -eq 1001 }).Count
@@ -67,13 +68,26 @@ $evTdr     = @($sysEvents | Where-Object { $_.Id -eq 4101 }).Count
 $evDisk51  = @($sysEvents | Where-Object { $_.Id -eq 51 }).Count
 $evDisk129 = @($sysEvents | Where-Object { $_.Id -eq 129 }).Count
 $evDisk153 = @($sysEvents | Where-Object { $_.Id -eq 153 }).Count
+
+# Attribute disk events specifically to USB disks (UASPStor / USBSTOR / Harddisk<N>)
+$usbAttributedDiskEvents = 0
+foreach ($de in ($sysEvents | Where-Object { $_.Id -in @(51,129,153) })) {
+    $isUsbEv = ($de.ProviderName -match 'UASPStor|USBSTOR')
+    if (-not $isUsbEv -and $de.Message -match 'Harddisk(\d+)') {
+        $dn = [int]$Matches[1]
+        if ($usbDiskNums -contains $dn) { $isUsbEv = $true }
+    }
+    if ($isUsbEv) { $usbAttributedDiskEvents++ }
+}
+
+# Fix WHEA-17 bug: only count events AFTER current boot+45s as current-session mid-session!
 $evWheaAll = @($sysEvents | Where-Object { $_.Id -eq 17 }).Count
-$evWheaMid = @($sysEvents | Where-Object { $_.Id -eq 17 -and $_.TimeCreated -gt $boot.AddSeconds(45) }).Count
+$evWheaCurrentBootMid = @($sysEvents | Where-Object { $_.Id -eq 17 -and $_.TimeCreated -ge $boot -and $_.TimeCreated -gt $boot.AddSeconds(45) }).Count
+$evWheaCurrentBootInit = @($sysEvents | Where-Object { $_.Id -eq 17 -and $_.TimeCreated -ge $boot -and $_.TimeCreated -le $boot.AddSeconds(45) }).Count
 
 $werEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1001; StartTime = $since } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'LiveKernelEvent' })
 $wer193 = @($werEvents | Where-Object { $_.Message -match 'P1:\s*193\b' }).Count
 $wer141 = @($werEvents | Where-Object { $_.Message -match 'P1:\s*141\b' }).Count
-
 $appCrash = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = @(1000,1002); StartTime = $since } -ErrorAction SilentlyContinue)
 
 if ($evOom -gt 0) {
@@ -85,11 +99,11 @@ if ($evOom -gt 0) {
         signals = @('oom_2004')
     }
 }
-if ($evWheaMid -gt 0) {
+if ($evWheaCurrentBootMid -gt 0) {
     $findings += [ordered]@{
         id = 'PERF-002'; severity = 'high'; category = 'pcie-stability'
-        title = "$evWheaMid mid-session WHEA-17 PCIe errors since last boot"
-        evidence = "WHEA-17 mid-session=$evWheaMid; ASPM_AC_Off=$aspmAcOff"
+        title = "$evWheaCurrentBootMid mid-session WHEA-17 PCIe errors since last boot"
+        evidence = "WHEA-17 current-boot mid-session=$evWheaCurrentBootMid (init<=45s=$evWheaCurrentBootInit); ASPM_AC_Off=$aspmAcOff"
         impact = 'GPU/PCIe bus link renegotiation faults cause freezes and micro-stutters.'
         signals = @('whea_17_mid_session')
     }
@@ -106,8 +120,8 @@ if (($wer193 + $wer141) -ge 10) {
 if (($evDisk51 + $evDisk129 + $evDisk153) -gt 0) {
     $findings += [ordered]@{
         id = 'PERF-004'; severity = 'high'; category = 'storage-io-resets'
-        title = "Storage/USB I/O resets detected in last ${Days}d (51:$evDisk51, 129:$evDisk129, 153:$evDisk153)"
-        evidence = "Event 51=$evDisk51; Event 129=$evDisk129; Event 153=$evDisk153; USB_Suspend_AC_Off=$usbAcOff"
+        title = "Storage I/O resets detected in last ${Days}d (51:$evDisk51, 129:$evDisk129, 153:$evDisk153; USB-attributed:$usbAttributedDiskEvents)"
+        evidence = "Event 51=$evDisk51; Event 129=$evDisk129; Event 153=$evDisk153; USB_Attributed=$usbAttributedDiskEvents; USB_Suspend_AC_Off=$usbAcOff"
         impact = 'Causes sudden hangs or 0xc0000006/0xc0000005 crashes for apps/games hosted on affected drive.'
         signals = @('storage_io_resets')
     }
@@ -155,10 +169,12 @@ $payload = [ordered]@{
             kernel_power_41 = $evKp41
             gpu_tdr_4101 = $evTdr
             whea_17_total = $evWheaAll
-            whea_17_mid_session = $evWheaMid
+            whea_17_mid_session = $evWheaCurrentBootMid
+            whea_17_boot_init = $evWheaCurrentBootInit
             disk_51 = $evDisk51
             disk_129 = $evDisk129
             disk_153 = $evDisk153
+            usb_attributed_disk_events = $usbAttributedDiskEvents
             wer_0x193 = $wer193
             wer_0x141 = $wer141
             app_crash_hang_1000_1002 = $appCrash.Count

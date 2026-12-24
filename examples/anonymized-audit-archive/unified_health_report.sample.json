@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.1.0",
+  "generated_at_utc": "2026-12-24T00:05:17Z",
+  "overall_status": "warning",
+  "host": {
+    "os": "Microsoft Windows 11 Pro (Anonymized Reference)",
+    "os_build": "26300",
+    "is_admin": false
+  },
+  "module_statuses": {
+    "security_audit": "warning",
+    "disk_space_audit": "warning",
+    "performance_audit": "warning",
+    "ram_audit": "info",
+    "software_updates_audit": "warning",
+    "hardware_health_audit": "healthy"
+  },
+  "standalone_critical_high_findings": [
+    {
+      "module": "security-audit",
+      "finding_id": "SEC-004",
+      "severity": "high",
+      "title": "1 startup executable(s) failed Authenticode hash verification (HashMismatch)",
+      "evidence": "Acrobat Assistant 8.0 (C:\\Program Files\\Adobe\\Acrobat DC\\Acrobat\\Acrotray.exe)"
+    }
+  ],
+  "correlated_root_causes": [
+    {
+      "id": "CORR-002",
+      "severity": "high",
+      "confidence": "confirmed",
+      "title": "External USB Storage Bus Instability",
+      "modules": ["hardware-health-audit", "disk-space-audit", "performance-audit"],
+      "evidence": "USB-attributed Disk/UASPStor events=47; USB_Suspend_AC_Off=True; Near-full USB volumes: F: 5.22GB/1.5%, R: 2.27GB/1.8%",
+      "root_cause": "Confirmed USB storage bus/cable resets (UASPStor/USBSTOR/USB disk number match) causing mid-session I/O stalls."
+    },
+    {
+      "id": "CORR-005",
+      "severity": "high",
+      "confidence": "confirmed",
+      "title": "Startup Binary HashMismatch Matched to Pending Official Vendor Update",
+      "modules": ["security-audit", "software-updates-audit"],
+      "evidence": "Matched pair(s): Acrobat Assistant 8.0 <-> Adobe Acrobat (64-bit) (Adobe.Acrobat.Pro: 26.001.21529->26.003.22210)",
+      "root_cause": "A startup executable failing Authenticode verification corresponds directly to an outdated vendor package with an official update available."
+    }
+  ],
+  "prioritized_fixes": [
+    {
+      "fix_id": "FIX-002",
+      "priority": 1,
+      "severity": "high",
+      "title": "Stabilize external USB disk connection (direct high-power port/cable) and free >=10% space on near-full USB volumes",
+      "root_cause_id": "CORR-002",
+      "evidence": "USB-attributed resets=47 in 14d; Near-full USB volumes: F: 5.22GB/1.5%, R: 2.27GB/1.8%",
+      "expected_impact": "Stops intermittent UASPStor/Disk resets and eliminates 0xc0000006/0xc0000005 crashes on USB-hosted apps.",
+      "risks": "None for cable/port swap; moving/deleting files on USB volumes requires explicit user file selection.",
+      "prerequisites": "Close apps reading from the USB drive before unplugging or running chkdsk /f.",
+      "user_approval_required": true,
+      "rollback_instructions": "Physical port/cable swap is immediately reversible; restore any moved files from destination folder."
+    }
+  ],
+  "limitations_summary": [
+    "Optional osqueryi CLI not installed; used native Windows Defender, NetTCPIP, and Authenticode APIs.",
+    "Light mode avoids full-disk recursive crawls to keep I/O low; pass -DeepScan for gdu/czkawka tree & large-file analysis.",
+    "LibreHardwareMonitor is not running; live CPU/GPU thermal sensors unavailable (not auto-installed to avoid kernel drivers).",
+    "Optional smartctl (smartmontools) not installed; used native Get-PhysicalDisk."
+  ]
+}

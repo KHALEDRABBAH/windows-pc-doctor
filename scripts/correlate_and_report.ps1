@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-    Main Orchestrator: Runs/ingests all 6 read-only audit JSONs, correlates cross-module
-    root causes, and emits unified_health_report.json + PC_HEALTH_REPORT.md.
+    Main Orchestrator (v2.1.0): Runs/ingests all 6 read-only audit JSONs, correlates
+    cross-module root causes with strict anti-false-positive gates, surfaces standalone
+    critical/high findings, and emits unified_health_report.json + PC_HEALTH_REPORT.md.
 #>
 [CmdletBinding()]
 param(
     [switch]$RunAllModules,
+    [switch]$DeepScan,
     [int]$EventWindowDays = 14,
     [string]$ReportsDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'reports')
 )
@@ -29,6 +31,8 @@ if ($RunAllModules) {
         $outFile = Join-Path $ReportsDir "$($kv.Key).json"
         if ($kv.Key -eq 'performance-audit') {
             & $kv.Value -Days $EventWindowDays -OutputPath $outFile | Out-Null
+        } elseif ($kv.Key -eq 'disk-space-audit' -and $DeepScan) {
+            & $kv.Value -DeepScan -OutputPath $outFile | Out-Null
         } else {
             & $kv.Value -OutputPath $outFile | Out-Null
         }
@@ -37,7 +41,7 @@ if ($RunAllModules) {
 }
 
 # Load all 6 structured JSON reports
-$data = @{}
+$data = [ordered]@{}
 foreach ($name in $moduleScripts.Keys) {
     $path = Join-Path $ReportsDir "$name.json"
     if (-not (Test-Path $path)) { throw "Missing module output: $path (run with -RunAllModules)" }
@@ -51,15 +55,6 @@ $ram  = $data['ram-audit']
 $upd  = $data['software-updates-audit']
 $hw   = $data['hardware-health-audit']
 
-# Collect all signals across modules
-$allSignals = @()
-foreach ($m in $data.Values) {
-    foreach ($f in $m.findings) {
-        if ($f.signals) { $allSignals += @($f.signals) }
-    }
-}
-
-# Cross-Module Root-Cause Correlation Engine
 $correlated = @()
 $proposedFixes = @()
 
@@ -85,64 +80,95 @@ function Add-ProposedFix {
     }
 }
 
-# CORR-001: Virtual Memory / Commit Exhaustion
-if ($ram.metrics.usb_pagefile_trap -or ($perf.metrics.event_counts_last_days.oom_2004 -gt 0) -or ($ram.metrics.commit_pct -ge 75 -and $disk.metrics.c_free_gb -lt 20)) {
+# ==============================================================================
+# CROSS-MODULE CORRELATION ENGINE (STRICT ANTI-FALSE-POSITIVE GATES)
+# ==============================================================================
+
+# CORR-001: Virtual Memory / Commit Ceiling Exhaustion
+$noActivePF = (@($ram.metrics.active_pagefiles).Count -eq 0)
+$oomCount   = [int]$perf.metrics.event_counts_last_days.oom_2004
+$commitHigh = ($ram.metrics.commit_pct -ge 75)
+$cTight     = ($null -ne $disk.metrics.c_free_gb -and $disk.metrics.c_free_gb -lt 15)
+
+if ($ram.metrics.usb_pagefile_trap -or $noActivePF -or ($oomCount -gt 0 -and ($commitHigh -or $cTight))) {
     $correlated += [ordered]@{
-        id = 'CORR-001'; severity = 'critical'
-        title = 'Virtual Memory / Commit Ceiling Exhaustion Risk'
+        id = 'CORR-001'; severity = 'critical'; confidence = 'confirmed'
+        title = 'Virtual Memory / Commit Ceiling Exhaustion'
         modules = @('ram-audit', 'disk-space-audit', 'performance-audit')
-        evidence = "USB_Pagefile_Trap=$($ram.metrics.usb_pagefile_trap); Commit=$($ram.metrics.commit_pct)%; C_Free=$($disk.metrics.c_free_gb) GB; OOM_2004=$($perf.metrics.event_counts_last_days.oom_2004)"
-        root_cause = 'Commit ceiling constrained by pagefile placement or insufficient C: expansion headroom.'
+        evidence = "USB_Pagefile_Trap=$($ram.metrics.usb_pagefile_trap); ActivePagefiles=$(@($ram.metrics.active_pagefiles).Count); Commit=$($ram.metrics.commit_pct)%; C_Free=$($disk.metrics.c_free_gb) GB; OOM_2004=$oomCount"
+        root_cause = 'Commit ceiling constrained by invalid/missing pagefile or severe C: expansion starvation.'
     }
     Add-ProposedFix -Id 'FIX-001' -Priority 1 -Severity 'critical' `
-        -Title 'Ensure active pagefile is hosted only on internal NVMe/SATA with >=10 GB free buffer' `
+        -Title 'Configure active pagefile on internal NVMe/SATA drive with >=10 GB safety buffer' `
         -RootCauseId 'CORR-001' `
-        -Evidence "Commit=$($ram.metrics.commit_pct)%, C: free=$($disk.metrics.c_free_gb) GB, USB_Trap=$($ram.metrics.usb_pagefile_trap)" `
+        -Evidence "USB_Trap=$($ram.metrics.usb_pagefile_trap), ActivePF=$(@($ram.metrics.active_pagefiles).Count), Commit=$($ram.metrics.commit_pct)%, OOM_2004=$oomCount" `
         -ExpectedImpact 'Eliminates Event 2004 silent app/game exits and stabilizes Commit Charge.' `
         -Risks 'Requires a reboot; over-allocating max pagefile near 0 GB free can starve the drive.' `
         -Prerequisites 'Administrator privileges; >=10 GB free space on target internal drive.' `
         -UserApprovalRequired $true `
         -RollbackInstructions 'Re-open SystemPropertiesPerformance -> Virtual Memory and restore previous PagingFiles settings, then reboot.'
+} elseif ($oomCount -gt 0) {
+    $correlated += [ordered]@{
+        id = 'CORR-001'; severity = 'info'; confidence = 'inconclusive'
+        title = 'Historical OOM Events Detected (Current Pagefile & Commit Healthy)'
+        modules = @('ram-audit', 'performance-audit')
+        evidence = "Past OOM_2004=$oomCount, but USB_Trap=False, ActivePF=$(@($ram.metrics.active_pagefiles).Count), Commit=$($ram.metrics.commit_pct)%"
+        root_cause = 'Insufficient evidence to blame current pagefile configuration; past OOM may have been caused by a transient workload spike or already-resolved fix.'
+    }
 }
 
-# CORR-002: External USB Bus / Storage Instability
-$diskIoCount = $perf.metrics.event_counts_last_days.disk_51 + $perf.metrics.event_counts_last_days.disk_129 + $perf.metrics.event_counts_last_days.disk_153
-$lowUsbVols = @($disk.metrics.volumes | Where-Object { $_.bus_type -eq 'USB' -and ($_.free_pct -lt 5 -or $_.free_gb -lt 5) })
-if ($hw.metrics.has_external_usb_disk -and $diskIoCount -gt 0) {
+# CORR-002: External USB Bus / Storage Instability (requires USB-attributed disk events!)
+$diskIoCount = [int]$perf.metrics.event_counts_last_days.disk_51 + [int]$perf.metrics.event_counts_last_days.disk_129 + [int]$perf.metrics.event_counts_last_days.disk_153
+$usbDiskEv   = if ($null -ne $perf.metrics.event_counts_last_days.PSObject.Properties['usb_attributed_disk_events']) {
+    [int]$perf.metrics.event_counts_last_days.usb_attributed_disk_events
+} else { 0 }
+$lowUsbVols  = @($disk.metrics.volumes | Where-Object { $_.bus_type -eq 'USB' -and ($_.free_pct -lt 5 -or $_.free_gb -lt 5) })
+
+if ($hw.metrics.has_external_usb_disk -and $usbDiskEv -gt 0) {
     $usbSummary = if ($lowUsbVols.Count -gt 0) { ($lowUsbVols | ForEach-Object { "$($_.drive) $($_.free_gb)GB/$($_.free_pct)%" }) -join ', ' } else { 'none <5%' }
     $correlated += [ordered]@{
-        id = 'CORR-002'; severity = 'high'
-        title = 'External USB Storage Bus Instability & Partition Congestion'
+        id = 'CORR-002'; severity = 'high'; confidence = 'confirmed'
+        title = 'External USB Storage Bus Instability'
         modules = @('hardware-health-audit', 'disk-space-audit', 'performance-audit')
-        evidence = "External USB disk present; Disk Events (51:$($perf.metrics.event_counts_last_days.disk_51), 129:$($perf.metrics.event_counts_last_days.disk_129), 153:$($perf.metrics.event_counts_last_days.disk_153)); USB_Suspend_AC_Off=$($perf.metrics.usb_selective_suspend_ac_off); Near-full USB volumes: $usbSummary"
-        root_cause = 'Intermittent USB bridge/cable resets compounded by near-full NTFS partitions on the external drive cause mid-session I/O stalls and app/game crashes.'
+        evidence = "USB-attributed Disk/UASPStor events=$usbDiskEv (total 51/129/153=$diskIoCount); USB_Suspend_AC_Off=$($perf.metrics.usb_selective_suspend_ac_off); Near-full USB volumes: $usbSummary"
+        root_cause = 'Confirmed USB storage bus/cable resets (UASPStor/USBSTOR/USB disk number match) causing mid-session I/O stalls.'
     }
     Add-ProposedFix -Id 'FIX-002' -Priority 1 -Severity 'high' `
         -Title 'Stabilize external USB disk connection (direct high-power port/cable) and free >=10% space on near-full USB volumes' `
         -RootCauseId 'CORR-002' `
-        -Evidence "Events 51/129/153 total=$diskIoCount in $($perf.metrics.event_counts_last_days.window_days)d; USB volumes near full: $usbSummary" `
+        -Evidence "USB-attributed resets=$usbDiskEv in $($perf.metrics.event_counts_last_days.window_days)d; Near-full USB volumes: $usbSummary" `
         -ExpectedImpact 'Stops intermittent UASPStor/Disk resets and eliminates 0xc0000006/0xc0000005 crashes on USB-hosted apps.' `
         -Risks 'None for cable/port swap; moving/deleting files on USB volumes requires explicit user file selection.' `
         -Prerequisites 'Close apps reading from the USB drive before unplugging or running chkdsk /f.' `
         -UserApprovalRequired $true `
         -RollbackInstructions 'Physical port/cable swap is immediately reversible; restore any moved files from destination folder.'
+} elseif ($diskIoCount -gt 0) {
+    $correlated += [ordered]@{
+        id = 'CORR-002'; severity = 'medium'; confidence = 'inconclusive'
+        title = 'Storage I/O Resets Detected (Target Bus Unconfirmed)'
+        modules = @('hardware-health-audit', 'performance-audit')
+        evidence = "Disk Events 51/129/153 total=$diskIoCount, but USB-attributed count=0"
+        root_cause = 'Storage I/O retries occurred, but Event Log details did not conclusively map them to an external USB disk; inspect Event Viewer System log messages before replacing cables.'
+    }
 }
 
-# CORR-003: GPU / PCIe Watchdog & VRAM Pressure
-$werGpu = $perf.metrics.event_counts_last_days.wer_0x193 + $perf.metrics.event_counts_last_days.wer_0x141
-if ($hw.metrics.has_discrete_gpu -and ($perf.metrics.event_counts_last_days.whea_17_mid_session -gt 0 -or $werGpu -ge 10)) {
+# CORR-003: Discrete GPU / PCIe Watchdog Pressure (current-boot WHEA-17 fixed!)
+$werGpu = [int]$perf.metrics.event_counts_last_days.wer_0x193 + [int]$perf.metrics.event_counts_last_days.wer_0x141
+$wheaMid = [int]$perf.metrics.event_counts_last_days.whea_17_mid_session
+if ($hw.metrics.has_discrete_gpu -and ($wheaMid -gt 0 -or $werGpu -ge 10)) {
     $gpuNames = ($hw.metrics.gpus | ForEach-Object { $_.name }) -join '; '
+    $conf = if ($wheaMid -gt 0 -and -not $perf.metrics.pcie_aspm_ac_off) { 'confirmed' } else { 'likely' }
     $correlated += [ordered]@{
-        id = 'CORR-003'; severity = 'high'
-        title = 'Discrete GPU Watchdog Timeouts (WER 0x193 / 0x141) Under Load'
+        id = 'CORR-003'; severity = 'high'; confidence = $conf
+        title = 'Discrete GPU Watchdog Timeouts (WER 0x193 / 0x141) or Mid-Session PCIe Faults'
         modules = @('performance-audit', 'hardware-health-audit')
-        evidence = "GPUs: $gpuNames; WER 0x193=$($perf.metrics.event_counts_last_days.wer_0x193), 0x141=$($perf.metrics.event_counts_last_days.wer_0x141); WHEA-17 mid-session=$($perf.metrics.event_counts_last_days.whea_17_mid_session); ASPM_AC_Off=$($perf.metrics.pcie_aspm_ac_off)"
-        root_cause = 'GPU driver watchdog timeouts triggered during high VRAM/3D load or competing overlays (ASPM on AC is already off, pointing to VRAM pressure or overlay/driver contention).'
+        evidence = "GPUs: $gpuNames; WER 0x193=$($perf.metrics.event_counts_last_days.wer_0x193), 0x141=$($perf.metrics.event_counts_last_days.wer_0x141); Current-boot WHEA-17 mid-session=$wheaMid; ASPM_AC_Off=$($perf.metrics.pcie_aspm_ac_off)"
+        root_cause = if (-not $perf.metrics.pcie_aspm_ac_off -and $wheaMid -gt 0) { 'Aggressive PCIe ASPM on AC causing mid-session WHEA-17 bus faults.' } else { 'GPU watchdog timeouts under high VRAM/3D load or competing overlays (ASPM on AC is already off).' }
     }
     Add-ProposedFix -Id 'FIX-003' -Priority 2 -Severity 'high' `
-        -Title 'Keep overlapping GPU overlays disabled, cap in-game texture/shadow cache to fit VRAM, and verify clean GPU driver state' `
+        -Title 'Keep overlapping GPU overlays disabled, cap in-game texture/shadow cache to fit VRAM, and verify PCIe ASPM=Off on AC' `
         -RootCauseId 'CORR-003' `
-        -Evidence "WER 0x193=$($perf.metrics.event_counts_last_days.wer_0x193), 0x141=$($perf.metrics.event_counts_last_days.wer_0x141)" `
+        -Evidence "WER 0x193=$($perf.metrics.event_counts_last_days.wer_0x193), 0x141=$($perf.metrics.event_counts_last_days.wer_0x141), WHEA-17 mid-session=$wheaMid" `
         -ExpectedImpact 'Reduces DirectX watchdog resets (0x193/0x141) and prevents 3D app freezes.' `
         -Risks 'Minimal; slightly lower texture/shadow preset in VRAM-heavy titles.' `
         -Prerequisites 'Back up any game config (.ini) to .bak before editing; confirm user does not actively need NVIDIA/Discord overlay.' `
@@ -150,76 +176,155 @@ if ($hw.metrics.has_discrete_gpu -and ($perf.metrics.event_counts_last_days.whea
         -RollbackInstructions 'Re-enable desired overlay in app settings or restore game .ini from its .bak copy.'
 }
 
-# CORR-004: System Drive C: Headroom Pressure
-if ($disk.metrics.c_free_gb -lt 20 -or $disk.metrics.c_free_pct -lt 10) {
-    $reclMB = $disk.metrics.reclaimable_candidates_mb.user_temp_mb + $disk.metrics.reclaimable_candidates_mb.crash_dumps_mb
+# CORR-004: System Drive C: Pressure (checks actual CrashDumps/Temp thresholds & secondary internal drive availability!)
+$tempMB  = [double]$disk.metrics.reclaimable_candidates_mb.user_temp_mb
+$dumpsMB = [double]$disk.metrics.reclaimable_candidates_mb.crash_dumps_mb
+$altInternal = @($disk.metrics.volumes | Where-Object { $_.drive -ne 'C:' -and $_.bus_type -ne 'USB' -and $_.free_gb -ge 20 })
+if ($null -ne $disk.metrics.c_free_gb -and ($disk.metrics.c_free_gb -lt 20 -or $disk.metrics.c_free_pct -lt 10)) {
+    $isCrashLoop = ($dumpsMB -ge 500 -or $tempMB -ge 1024)
+    $altHint = if ($altInternal.Count -gt 0) { "Secondary internal drive available: $($altInternal[0].drive) ($($altInternal[0].free_gb) GB free)." } else { 'No secondary internal drive with >=20 GB free detected.' }
     $correlated += [ordered]@{
-        id = 'CORR-004'; severity = 'medium'
-        title = "System Volume C: Below Recommended 20 GB / 10% Safety Buffer ($($disk.metrics.c_free_gb) GB / $($disk.metrics.c_free_pct)%)"
+        id = 'CORR-004'; severity = 'medium'; confidence = 'confirmed'
+        title = if ($isCrashLoop) { "Crash/Temp-Induced C: Pressure ($($disk.metrics.c_free_gb) GB / $($disk.metrics.c_free_pct)%)" } else { "System Volume C: Below 20 GB / 10% Safety Buffer ($($disk.metrics.c_free_gb) GB / $($disk.metrics.c_free_pct)%)" }
         modules = @('disk-space-audit', 'ram-audit')
-        evidence = "C: free=$($disk.metrics.c_free_gb) GB ($($disk.metrics.c_free_pct)%); active C:\pagefile.sys peak=$($ram.metrics.active_pagefiles[0].peak_mb) MB; Temp+CrashDumps=${reclMB} MB"
-        root_cause = 'Combined user project growth and OS/app caches reduced C: below the 10% SSD/pagefile comfort margin.'
+        evidence = "C: free=$($disk.metrics.c_free_gb) GB ($($disk.metrics.c_free_pct)%); Temp=${tempMB} MB; CrashDumps=${dumpsMB} MB; $altHint"
+        root_cause = if ($isCrashLoop) { 'Accumulated CrashDumps/Temp files are actively shrinking C: headroom.' } else { 'User data and installed apps reduced C: below the 10% SSD/pagefile comfort margin (Temp/CrashDumps are already small).' }
     }
+    $fixTitle = if ($isCrashLoop) { 'Clean verified >3-day Temp and old CrashDumps to restore C: headroom' } elseif ($altInternal.Count -gt 0) { "Review large user folders on C: and optionally archive selected items to $($altInternal[0].drive)" } else { 'Audit large user/app folders on C: with -DeepScan and remove only user-approved items' }
     Add-ProposedFix -Id 'FIX-004' -Priority 2 -Severity 'medium' `
-        -Title 'Run targeted safe maintenance (Temp >3d, verified caches, optional user-selected archive move to D:)' `
+        -Title $fixTitle `
         -RootCauseId 'CORR-004' `
-        -Evidence "C: free=$($disk.metrics.c_free_gb) GB ($($disk.metrics.c_free_pct)%); D: has ample free space for optional user project archiving." `
+        -Evidence "C: free=$($disk.metrics.c_free_gb) GB ($($disk.metrics.c_free_pct)%); Temp=${tempMB} MB; CrashDumps=${dumpsMB} MB; $altHint" `
         -ExpectedImpact 'Restores >=20 GB C: headroom for smooth Windows updates, pagefile growth, and NVMe SSD longevity.' `
         -Risks 'Low when limited to safe >3-day temp/cache targets; zero personal files touched without explicit item-by-item approval.' `
-        -Prerequisites 'Close active browsers/installers before cleaning caches; user approves any optional folder move.' `
+        -Prerequisites 'Close active browsers/installers before cleaning caches; explicit user confirmation required for any folder move.' `
         -UserApprovalRequired $true `
-        -RollbackInstructions 'Temp/cache files regenerate automatically; any user-approved moved folders can be moved back from D: to C:.'
+        -RollbackInstructions 'Temp/cache files regenerate automatically; any user-approved moved folders can be moved back to their original location.'
 }
 
-# CORR-005: Security Integrity & Software Patch Drift
-if ($sec.metrics.startup_hash_mismatch_count -gt 0 -or ($null -ne $sec.metrics.defender_signature_age_days -and $sec.metrics.defender_signature_age_days -gt 7) -or $upd.metrics.pending_upgrades_count -gt 0) {
-    $sev = if ($sec.metrics.startup_hash_mismatch_count -gt 0) { 'high' } else { 'medium' }
-    $correlated += [ordered]@{
-        id = 'CORR-005'; severity = $sev
-        title = 'Binary Signature Mismatch & Pending Software Updates'
-        modules = @('security-audit', 'software-updates-audit')
-        evidence = "Startup HashMismatch=$($sec.metrics.startup_hash_mismatch_count); Defender sig age=$($sec.metrics.defender_signature_age_days)d; Pending winget upgrades=$($upd.metrics.pending_upgrades_count)"
-        root_cause = 'Modified/corrupted startup binary signature (e.g., Acrobat Acrotray.exe) alongside pending vendor package updates.'
+# CORR-005: Security Integrity + Matching Vendor Package Update (NO false correlation on unrelated packages!)
+$hmItems = @()
+if ($null -ne $sec.metrics.PSObject.Properties['startup_hash_mismatch_items']) {
+    $hmItems = @($sec.metrics.startup_hash_mismatch_items)
+}
+$pendingUpgrades = @($upd.metrics.pending_upgrades)
+$matchedPairs = @()
+foreach ($hm in $hmItems) {
+    $tokens = @($hm.name, $hm.product, $hm.company) | Where-Object { $_ } | ForEach-Object { ($_ -split '[^A-Za-z0-9]+') } | Where-Object { $_.Length -ge 4 -and $_ -notin @('Assistant','Helper','Update','Updater','Windows','System','Program','Files') } | Select-Object -Unique
+    foreach ($pu in $pendingUpgrades) {
+        $puHay = "$($pu.name) $($pu.id)"
+        $hit = $tokens | Where-Object { $puHay -match [regex]::Escape($_) } | Select-Object -First 1
+        if ($hit) {
+            $matchedPairs += "$($hm.name) <-> $($pu.name) ($($pu.id): $($pu.installed_version)->$($pu.available_version))"
+            break
+        }
     }
-    Add-ProposedFix -Id 'FIX-005' -Priority 2 -Severity $sev `
-        -Title 'Repair/reinstall any HashMismatch application from official vendor installer and selectively apply approved winget updates' `
+}
+
+if ($matchedPairs.Count -gt 0) {
+    $correlated += [ordered]@{
+        id = 'CORR-005'; severity = 'high'; confidence = 'confirmed'
+        title = 'Startup Binary HashMismatch Matched to Pending Official Vendor Update'
+        modules = @('security-audit', 'software-updates-audit')
+        evidence = "Matched pair(s): $($matchedPairs -join '; ')"
+        root_cause = 'A startup executable failing Authenticode verification corresponds directly to an outdated vendor package with an official update available.'
+    }
+    Add-ProposedFix -Id 'FIX-005' -Priority 2 -Severity 'high' `
+        -Title 'Repair or upgrade the matched HashMismatch application from its official vendor package' `
         -RootCauseId 'CORR-005' `
-        -Evidence "HashMismatch count=$($sec.metrics.startup_hash_mismatch_count); Pending winget upgrades=$($upd.metrics.pending_upgrades_count)" `
+        -Evidence ($matchedPairs -join '; ') `
         -ExpectedImpact 'Restores verified Authenticode binary integrity and closes known software security/stability bugs.' `
-        -Risks 'Updating certain runtimes or tools may change minor behavior; upgrade packages individually rather than blindly running upgrade --all.' `
+        -Risks 'Official upgrade may reset custom app plugins or prompt vendor sign-in; review before upgrading.' `
         -Prerequisites 'Close target application before repair/upgrade; verify official vendor source.' `
         -UserApprovalRequired $true `
-        -RollbackInstructions 'Reinstall previous package version via winget install --id <ID> --version <prev> or vendor archive.'
+        -RollbackInstructions 'Reinstall previous package version via winget install --id <ID> --version <prev> or vendor installer archive.'
 }
 
-# CORR-006: Single-Channel RAM Capacity & Bandwidth Advisory
-if ($ram.metrics.dimm_count -eq 1 -and $ram.metrics.used_ram_pct -ge 70) {
+# CORR-006: Single-Channel RAM Under Heavy Multitasking (enforces ALL 3 documented criteria!)
+$chMode = if ($null -ne $ram.metrics.PSObject.Properties['channel_mode']) { [string]$ram.metrics.channel_mode } else { 'unknown' }
+$heavyCount = if ($null -ne $ram.metrics.PSObject.Properties['heavy_memory_suites_count']) { [int]$ram.metrics.heavy_memory_suites_count } else { @($ram.metrics.top_memory_suites | Where-Object { $_.ram_mb -ge 300 }).Count }
+
+if ($chMode -eq 'single_channel_likely' -and $ram.metrics.used_ram_pct -ge 75 -and $heavyCount -ge 5) {
     $correlated += [ordered]@{
-        id = 'CORR-006'; severity = 'info'
-        title = "Single-Channel RAM ($($ram.metrics.total_ram_gb) GB) Under Heavy Multitasking ($($ram.metrics.used_ram_pct)% Used)"
+        id = 'CORR-006'; severity = 'info'; confidence = 'likely'
+        title = "Likely Single-Channel RAM ($($ram.metrics.total_ram_gb) GB) Under Heavy Multitasking ($($ram.metrics.used_ram_pct)% Used, $heavyCount Heavy Suites)"
         modules = @('ram-audit', 'performance-audit')
-        evidence = "1 DIMM populated ($($ram.metrics.dimms[0].capacity_gb) GB @ $($ram.metrics.dimms[0].speed_mhz) MHz); Used=$($ram.metrics.used_ram_pct)%; Available=$($ram.metrics.available_ram_gb) GB"
-        root_cause = 'Heavy simultaneous browser + IDE + media usage on a single 16 GB stick limits memory bandwidth and headroom.'
+        evidence = "channel_mode=$chMode (1/$($ram.metrics.total_ram_slots) slots); Used=$($ram.metrics.used_ram_pct)%; Heavy suites >=300MB=$heavyCount"
+        root_cause = 'Heavy simultaneous multitasking across 5+ memory-intensive suites on a likely single-channel 1-DIMM board.'
     }
     Add-ProposedFix -Id 'FIX-006' -Priority 3 -Severity 'info' `
-        -Title 'Close unused browser/app suites during heavy workloads (and consider adding a matching 2nd RAM stick for Dual-Channel)' `
+        -Title 'Close unused browser/app suites during heavy workloads (verify channel mode with CPU-Z before any RAM upgrade)' `
         -RootCauseId 'CORR-006' `
-        -Evidence "Single-Channel 1x$($ram.metrics.dimms[0].capacity_gb) GB; Current Used=$($ram.metrics.used_ram_pct)%" `
-        -ExpectedImpact 'Immediate RAM headroom without fake RAM cleaners; Dual-Channel hardware upgrade doubles memory bandwidth.' `
+        -Evidence "channel_mode=$chMode; Used=$($ram.metrics.used_ram_pct)%; Heavy suites=$heavyCount" `
+        -ExpectedImpact 'Immediate RAM headroom without fake RAM cleaners; adding a matching 2nd DIMM doubles bandwidth if single-channel is confirmed.' `
         -Risks 'None (no OS or registry changes).' `
-        -Prerequisites 'For hardware upgrade: verify matching DDR speed/voltage and available SO-DIMM slot.' `
+        -Prerequisites 'Confirm actual channel mode & empty SO-DIMM slot via CPU-Z or service manual before purchasing RAM.' `
         -UserApprovalRequired $true `
         -RollbackInstructions 'Reopen closed apps anytime; hardware DIMM is physically removable.'
 }
 
-# Overall severity
-$overall = 'healthy'
-if (@($correlated | Where-Object { $_.severity -eq 'critical' }).Count -gt 0) { $overall = 'critical' }
-elseif (@($correlated | Where-Object { $_.severity -eq 'high' }).Count -gt 0) { $overall = 'warning' }
-elseif ($correlated.Count -gt 0) { $overall = 'info' }
+# ==============================================================================
+# P0 FIX: SURFACE STANDALONE CRITICAL/HIGH MODULE FINDINGS & COMPUTE TRUE WORST STATUS
+# ==============================================================================
+$standaloneAlerts = @()
+foreach ($mName in $data.Keys) {
+    foreach ($f in @($data[$mName].findings)) {
+        if ($f.severity -in @('critical', 'high')) {
+            $standaloneAlerts += [ordered]@{
+                module = $mName
+                finding_id = $f.id
+                severity = $f.severity
+                title = $f.title
+                evidence = $f.evidence
+            }
+            # Ensure critical security/hardware findings ALWAYS produce an actionable fix even with 0 correlations!
+            if ($f.id -eq 'SEC-001') {
+                Add-ProposedFix -Id 'FIX-SEC-001' -Priority 1 -Severity 'critical' `
+                    -Title 'Re-enable Windows Defender Real-Time Protection immediately' `
+                    -RootCauseId 'SEC-001' -Evidence $f.evidence `
+                    -ExpectedImpact 'Restores active real-time malware protection.' `
+                    -Risks 'None (restores OS security baseline).' `
+                    -Prerequisites 'Administrator privileges or Windows Security UI.' `
+                    -UserApprovalRequired $true `
+                    -RollbackInstructions 'Can be toggled in Windows Security -> Virus & threat protection settings.'
+            } elseif ($f.id -eq 'HW-001') {
+                Add-ProposedFix -Id 'FIX-HW-001' -Priority 1 -Severity 'critical' `
+                    -Title 'Back up all data from unhealthy physical disk immediately' `
+                    -RootCauseId 'HW-001' -Evidence $f.evidence `
+                    -ExpectedImpact 'Prevents permanent data loss ahead of imminent drive failure.' `
+                    -Risks 'Continuing heavy writes on a failing drive accelerates degradation.' `
+                    -Prerequisites 'Healthy backup destination drive.' `
+                    -UserApprovalRequired $true `
+                    -RollbackInstructions 'Read-only backup copy does not alter original drive.'
+            }
+        }
+    }
+}
+
+# Compute overall_status from WORST severity across ALL 6 modules + ALL findings + ALL correlations!
+$rankMap = @{ 'healthy' = 0; 'info' = 1; 'low' = 1; 'medium' = 2; 'warning' = 2; 'high' = 2; 'critical' = 3 }
+$maxRank = 0
+foreach ($m in $data.Values) {
+    $r = $rankMap[[string]$m.status]
+    if ($r -gt $maxRank) { $maxRank = $r }
+    foreach ($f in @($m.findings)) {
+        $fr = $rankMap[[string]$f.severity]
+        if ($fr -gt $maxRank) { $maxRank = $fr }
+    }
+}
+foreach ($c in $correlated) {
+    $cr = $rankMap[[string]$c.severity]
+    if ($cr -gt $maxRank) { $maxRank = $cr }
+}
+$overall = switch ($maxRank) {
+    3 { 'critical' }
+    2 { 'warning' }
+    1 { 'info' }
+    default { 'healthy' }
+}
 
 $unified = [ordered]@{
-    schema_version = '1.0.0'
+    schema_version = '1.1.0'
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     overall_status = $overall
     host = $ram.host
@@ -231,8 +336,9 @@ $unified = [ordered]@{
         software_updates_audit = $upd.status
         hardware_health_audit  = $hw.status
     }
+    standalone_critical_high_findings = $standaloneAlerts
     correlated_root_causes = $correlated
-    prioritized_fixes = ($proposedFixes | Sort-Object { $_.priority })
+    prioritized_fixes = @($proposedFixes | Sort-Object { $_.priority })
     limitations_summary = @(
         $sec.limitations + $disk.limitations + $perf.limitations + $ram.limitations + $upd.limitations + $hw.limitations |
         Where-Object { $_ } | Select-Object -Unique
@@ -248,7 +354,7 @@ $md = New-Object System.Text.StringBuilder
 [void]$md.AppendLine("")
 [void]$md.AppendLine("- **Generated (UTC):** ``$($unified.generated_at_utc)``")
 [void]$md.AppendLine("- **Host OS:** $($ram.host.os) (Build ``$($ram.host.os_build)``) | **Elevated:** ``$($ram.host.is_admin)``")
-[void]$md.AppendLine("- **Overall Health Status:** **$($overall.ToUpper())** *(Strictly Read-Only — 0 system changes made)*")
+[void]$md.AppendLine("- **Overall Health Status:** **$($overall.ToUpper())** *(Worst severity across all 6 modules + correlations; 0 system changes made)*")
 [void]$md.AppendLine("")
 [void]$md.AppendLine("## 1. Module Status Summary")
 [void]$md.AppendLine("")
@@ -257,20 +363,33 @@ $md = New-Object System.Text.StringBuilder
 [void]$md.AppendLine("| **Security Audit** | ``$($sec.status)`` | Defender RT: ``$($sec.metrics.defender_realtime_enabled)`` (Sig age: ``$($sec.metrics.defender_signature_age_days)d``), HashMismatch: ``$($sec.metrics.startup_hash_mismatch_count)``, Orphans: ``$($sec.metrics.startup_orphan_count)`` |")
 [void]$md.AppendLine("| **Disk Space Audit** | ``$($disk.status)`` | C: Free ``$($disk.metrics.c_free_gb) GB`` (``$($disk.metrics.c_free_pct)%``), Temp: ``$($disk.metrics.reclaimable_candidates_mb.user_temp_mb) MB``, CrashDumps: ``$($disk.metrics.reclaimable_candidates_mb.crash_dumps_mb) MB`` |")
 [void]$md.AppendLine("| **Performance Audit** | ``$($perf.status)`` | CPU: ``$($perf.metrics.cpu_usage_pct)%``, OOM(2004): ``$($perf.metrics.event_counts_last_days.oom_2004)``, WHEA-17 mid: ``$($perf.metrics.event_counts_last_days.whea_17_mid_session)``, WER 0x193/0x141: ``$($perf.metrics.event_counts_last_days.wer_0x193)/$($perf.metrics.event_counts_last_days.wer_0x141)`` |")
-[void]$md.AppendLine("| **RAM Audit** | ``$($ram.status)`` | Avail: ``$($ram.metrics.available_ram_gb) / $($ram.metrics.total_ram_gb) GB`` (``$($ram.metrics.used_ram_pct)%``), Commit: ``$($ram.metrics.commit_pct)%``, DIMMs: ``$($ram.metrics.dimm_count)``, USB PF Trap: ``$($ram.metrics.usb_pagefile_trap)`` |")
+[void]$md.AppendLine("| **RAM Audit** | ``$($ram.status)`` | Avail: ``$($ram.metrics.available_ram_gb) / $($ram.metrics.total_ram_gb) GB`` (``$($ram.metrics.used_ram_pct)%``), Commit: ``$($ram.metrics.commit_pct)%``, Channel: ``$chMode``, USB PF Trap: ``$($ram.metrics.usb_pagefile_trap)`` |")
 [void]$md.AppendLine("| **Software Updates** | ``$($upd.status)`` | Pending ``winget`` upgrades: ``$($upd.metrics.pending_upgrades_count)`` |")
-[void]$md.AppendLine("| **Hardware Health** | ``$($hw.status)`` | Disks: ``$($hw.metrics.physical_disks.Count)`` (all Healthy: ``$((@($hw.metrics.physical_disks | Where-Object { $_.health_status -ne 'Healthy' }).Count) -eq 0)``), Discrete GPU: ``$($hw.metrics.has_discrete_gpu)`` |")
+[void]$md.AppendLine("| **Hardware Health** | ``$($hw.status)`` | Disks: ``$(@($hw.metrics.physical_disks).Count)`` (all Healthy: ``$((@($hw.metrics.physical_disks | Where-Object { $_.health_status -ne 'Healthy' }).Count) -eq 0)``), Discrete GPU: ``$($hw.metrics.has_discrete_gpu)`` |")
 [void]$md.AppendLine("")
 [void]$md.AppendLine("## 2. Correlated Root Causes")
 [void]$md.AppendLine("")
-foreach ($c in $correlated) {
-    [void]$md.AppendLine("### [$($c.severity.ToUpper())] $($c.id) — $($c.title)")
-    [void]$md.AppendLine("- **Correlated Modules:** ``$($c.modules -join ', ')``")
-    [void]$md.AppendLine("- **Evidence:** $($c.evidence)")
-    [void]$md.AppendLine("- **Root Cause:** $($c.root_cause)")
+if ($correlated.Count -eq 0) {
+    [void]$md.AppendLine("_No cross-module correlated root causes triggered._")
+    [void]$md.AppendLine("")
+} else {
+    foreach ($c in $correlated) {
+        [void]$md.AppendLine("### [$($c.severity.ToUpper()) | confidence: $($c.confidence)] $($c.id) - $($c.title)")
+        [void]$md.AppendLine("- **Correlated Modules:** ``$($c.modules -join ', ')``")
+        [void]$md.AppendLine("- **Evidence:** $($c.evidence)")
+        [void]$md.AppendLine("- **Root Cause:** $($c.root_cause)")
+        [void]$md.AppendLine("")
+    }
+}
+if ($standaloneAlerts.Count -gt 0) {
+    [void]$md.AppendLine("## 3. Standalone High/Critical Module Findings")
+    [void]$md.AppendLine("")
+    foreach ($sa in $standaloneAlerts) {
+        [void]$md.AppendLine("- **[$($sa.severity.ToUpper())] ``$($sa.finding_id)`` ($($sa.module)):** $($sa.title) - _$($sa.evidence)_")
+    }
     [void]$md.AppendLine("")
 }
-[void]$md.AppendLine("## 3. Prioritized Recommendations (Approval & Rollback Contracts)")
+[void]$md.AppendLine("## 4. Prioritized Recommendations (Approval & Rollback Contracts)")
 [void]$md.AppendLine("")
 foreach ($fx in ($proposedFixes | Sort-Object { $_.priority })) {
     [void]$md.AppendLine("### P$($fx.priority) [$($fx.severity.ToUpper())] $($fx.fix_id): $($fx.title)")
@@ -283,7 +402,7 @@ foreach ($fx in ($proposedFixes | Sort-Object { $_.priority })) {
     [void]$md.AppendLine("- **Rollback Instructions:** $($fx.rollback_instructions)")
     [void]$md.AppendLine("")
 }
-[void]$md.AppendLine("## 4. Limitations & Permissions Notes")
+[void]$md.AppendLine("## 5. Limitations & Permissions Notes")
 [void]$md.AppendLine("")
 foreach ($lim in $unified.limitations_summary) {
     [void]$md.AppendLine("- $lim")
@@ -292,7 +411,7 @@ foreach ($lim in $unified.limitations_summary) {
 $mdPath = Join-Path $ReportsDir 'PC_HEALTH_REPORT.md'
 [IO.File]::WriteAllText($mdPath, $md.ToString(), (New-Object Text.UTF8Encoding($false)))
 
-Write-Host "`nUnified reports generated:" -ForegroundColor Green
+Write-Host "`nUnified reports generated (overall_status=$overall):" -ForegroundColor Green
 Write-Host "  JSON    : $unifiedJsonPath"
 Write-Host "  Markdown: $mdPath"
-Write-Host "  Correlated Root Causes: $($correlated.Count) | Prioritized Fixes: $($proposedFixes.Count)"
+Write-Host "  Correlated: $($correlated.Count) | Standalone High/Crit: $($standaloneAlerts.Count) | Fixes: $($proposedFixes.Count)"

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Independent Skill 6 - Strictly Read-Only Hardware Health Audit (Structured JSON).
+    Independent Skill 6 - Strictly Read-Only Hardware Health Audit (Structured JSON, v2.1.0).
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,7 @@ $findings = @()
 $limitations = @()
 $skippedAdmin = @()
 
-# 1. Physical Disks + Reliability Counters (if permitted)
+# 1. Physical Disks + Reliability Counters
 $disks = @()
 $hasUsbDisk = $false
 Get-PhysicalDisk | ForEach-Object {
@@ -58,7 +58,7 @@ Get-PhysicalDisk | ForEach-Object {
 
 $toolsUsed += [ordered]@{
     name = 'Windows Storage SMART (Get-PhysicalDisk)'; source = 'Native Windows'; available = $true
-    version = $os.BuildNumber; command_executed = 'Get-PhysicalDisk | Get-StorageReliabilityCounter'
+    version = [string]$os.BuildNumber; command_executed = 'Get-PhysicalDisk | Get-StorageReliabilityCounter'
 }
 
 # 2. GPU Inventory
@@ -82,15 +82,41 @@ $bats = @(Get-CimInstance Win32_Battery | ForEach-Object {
     }
 })
 
-# 4. Optional smartctl probe (never auto-installed)
+# 4. Real optional smartctl execution (when installed AND running as Administrator)
+$smartDevices = @()
 $smart = Get-Command smartctl -ErrorAction SilentlyContinue
 if ($smart) {
     $sVer = ((& smartctl --version 2>&1) | Select-Object -First 1)
-    $toolsUsed += [ordered]@{
-        name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $true
-        version = [string]$sVer; command_executed = if ($isAdmin) { 'smartctl --scan -j' } else { 'requires Admin on Windows' }
+    if ($isAdmin) {
+        $scanRaw = (& smartctl --scan -j 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $scanRaw) {
+            try {
+                $scanObj = $scanRaw | ConvertFrom-Json
+                foreach ($dev in $scanObj.devices) {
+                    $detRaw = (& smartctl -H -A -j $dev.name 2>$null) -join "`n"
+                    if ($detRaw) {
+                        $det = $detRaw | ConvertFrom-Json
+                        $smartDevices += [ordered]@{
+                            device = [string]$dev.name
+                            type = [string]$dev.type
+                            smart_passed = if ($det.smart_status) { [bool]$det.smart_status.passed } else { $null }
+                            temperature_c = if ($det.temperature) { $det.temperature.current } else { $null }
+                        }
+                    }
+                }
+            } catch {}
+        }
+        $toolsUsed += [ordered]@{
+            name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $true
+            version = [string]$sVer; command_executed = 'smartctl --scan -j; smartctl -H -A -j <device>'
+        }
+    } else {
+        $toolsUsed += [ordered]@{
+            name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $true
+            version = [string]$sVer; command_executed = 'skipped (requires Administrator on Windows)'
+        }
+        $skippedAdmin += 'smartctl raw SMART attribute query (requires Administrator on Windows)'
     }
-    if (-not $isAdmin) { $skippedAdmin += 'smartctl raw SMART attribute query (requires Administrator on Windows)' }
 } else {
     $toolsUsed += [ordered]@{
         name = 'smartctl'; source = 'smartmontools/smartmontools'; available = $false
@@ -119,6 +145,7 @@ $payload = [ordered]@{
     metrics = [ordered]@{
         physical_disks = $disks
         has_external_usb_disk = $hasUsbDisk
+        smartctl_devices = $smartDevices
         gpus = $gpus
         has_discrete_gpu = $hasDiscreteGpu
         batteries = $bats

@@ -1,29 +1,26 @@
-# 🩺 Windows PC Doctor `v2.0.0` — Modular AI Agent Diagnostic Suite
+# 🩺 Windows PC Doctor `v2.1.0` — Modular AI Agent Diagnostic Suite
 
-[![Release: v2.0.0](https://img.shields.io/badge/Release-v2.0.0-2563EB.svg)](./CHANGELOG.md)
+[![CI](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml)
+[![Release: v2.1.0](https://img.shields.io/badge/Release-v2.1.0-2563EB.svg)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6.svg)](#)
-[![Agent Skills Standard](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Claude%20%7C%20Cursor%20%7C%20Codex-7C3AED.svg)](#installation)
+[![Agent Skills Standard](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Claude%20%7C%20Cursor%20%7C%20Codex-7C3AED.svg)](#installation--quick-run)
 [![Read-Only First](https://img.shields.io/badge/Safety-AST%20Verified%20Read--Only%20First-16A34A.svg)](#iron-safety-laws)
 
 > **Turn any AI coding agent into a Senior Windows Systems & Reliability Engineer.**  
-> Now upgraded to **`v2.0.0`**: combines our **7-phase guided `windows-pc-doctor` runbook** with a **modular 6-skill read-only JSON diagnostic architecture + Cross-Module Root-Cause Correlation Engine**, backed by a **12-repository tool evaluation matrix** and **4-week longitudinal real-world proof**.
+> Production-hardened **`v2.1.0`**: combines our **7-phase guided `windows-pc-doctor` runbook** with **6 independent read-only JSON diagnostic skills**, a **false-positive-hardened Cross-Module Root-Cause Correlation Engine** (with `confirmed` / `likely` / `inconclusive` confidence tiers), **GitHub Actions CI regression tests**, a **12-repository tool evaluation matrix**, and **4-week longitudinal real-world proof**.
 
-🌐 **[اقرأ الدليل الكامل بالعربية (README.ar.md)](./README.ar.md)** | ⭐ **[Leave a Review & Share Your Results!](https://github.com/KHALEDRABBAH/windows-pc-doctor/issues/new?template=review-feedback.yml)**
+🌐 **[اقرأ الدليل الكامل بالعربية (README.ar.md)](./README.ar.md)** | 🤖 **[AI Index (`llms.txt`)](./llms.txt)** | 📦 **[Verifiable JSON Sample](./examples/anonymized-audit-archive/unified_health_report.sample.json)** | ⭐ **[Leave a Review!](https://github.com/KHALEDRABBAH/windows-pc-doctor/issues/new?template=review-feedback.yml)**
 
 ---
 
-## 🆕 What's New in `v2.0.0`
+## 🆕 Production Hardening in `v2.1.0`
 
-1. **6 Independent Read-Only JSON Audit Skills (`skills/`):**
-   - `security-audit` · `disk-space-audit` · `performance-audit` · `ram-audit` · `software-updates-audit` · `hardware-health-audit`
-   - Every skill emits structured JSON conforming to [`schemas/module-output.schema.json`](./schemas/module-output.schema.json) and finishes in seconds with minimal CPU/disk load.
-2. **Cross-Module Root-Cause Correlation Engine (`scripts/correlate_and_report.ps1`):**
-   - Stops treating metrics in isolation! Correlates signals across all 6 modules ([`docs/CORRELATION_RULES.md`](./docs/CORRELATION_RULES.md)) to detect real root causes (e.g., correlating `Acrotray.exe HashMismatch` with a pending `winget` Acrobat update, or correlating USB `Disk 51/129/153` resets with near-full external partitions!).
-   - Every proposed fix enforces a **6-field contract**: `evidence`, `expected_impact`, `risks`, `prerequisites`, `user_approval_required`, and `rollback_instructions`.
-3. **12-Repository Tool Evaluation Matrix ([`docs/TOOL_EVALUATION_MATRIX.md`](./docs/TOOL_EVALUATION_MATRIX.md)):**
-   - Audited `osquery`, `wazuh`, `czkawka`, `gdu`, `bleachbit`, `glances`, `LibreHardwareMonitor`, `phoronix-test-suite`, `psutil`, `winget-cli`, `topgrade`, and `smartmontools` — selecting only lightweight read-only tools and documenting why heavy/destructive tools were rejected.
-4. **4-Week Longitudinal Proof:** Verified zero OOM/BSOD/mid-session WHEA regressions across 4 full weeks of daily gaming + AI development!
+- **P0 Worst-Case Overall Status:** `overall_status` computes the worst severity across **all 6 modules, all standalone critical/high findings, and all correlations** — disabled Defender (`SEC-001`) or failing disks (`HW-001`) can never be masked as `healthy`.
+- **Anti-False-Positive Correlation & `inconclusive` Confidence:** Says *"insufficient evidence"* instead of inventing root causes (requires exact vendor/product match for `CORR-005`, USB disk attribution for `CORR-002`, current-boot `WHEA-17` windowing for `CORR-003`, and honest 3-state RAM channel detection `dual_or_multi_channel_likely` / `single_channel_likely` / `unknown`).
+- **Real Optional CLI Wiring:** Actually executes `osqueryi --json`, `gdu -n -o -` / `czkawka_cli big` (`-DeepScan`), and elevated `smartctl -H -A -j` when present — with zero-install native fallbacks when absent.
+- **Safe Backup Installer + Standalone Shared Runtime:** `install.ps1` backs up previous skills to `.backups\<timestamp>\` and deploys `%USERPROFILE%\.windows-pc-doctor-runtime` so `pc-health-orchestrator` runs standalone without the repo.
+- **GitHub Actions CI + Synthetic Regression Fixtures:** Automated `windows-latest` CI validates AST read-only safety, real JSON Schema conformance, P0 standalone-critical guard, anti-false-positive guard, live smoke execution, and zero-PII leaks on every commit.
 
 ---
 
@@ -95,6 +92,17 @@ npx skills add KHALEDRABBAH/windows-pc-doctor
 - **No Fake Optimizations:** Zero arbitrary registry tweaks, zero forced RAM cleaners, zero blind Windows service disabling, zero unknown-file deletion.
 - **Protected Zones Always Guarded:** Never auto-touches `.ssh`, `.cache`, `.docker`, `.ollama`, `.anaconda-desktop`, `.gemini`, browser logins/cookies, `Prefetch`, or personal project folders.
 - **Companion Portable Cleaner:** Pair with [KHALEDRABBAH/universal-windows-cleanup](https://github.com/KHALEDRABBAH/universal-windows-cleanup) for safe recurring maintenance.
+
+---
+
+## ❓ Frequently Asked Questions (FAQ)
+
+- **How is Windows PC Doctor different from generic Windows PC cleaners or debloaters?**  
+  Generic cleaners blindly delete `Prefetch`, `.cache`, or disable Windows services. Windows PC Doctor is a **read-only-first forensic diagnostic suite**: it proves root causes via Event Logs, CIM, `psutil`, and `winget` first, declares `inconclusive` when evidence is insufficient, and requires explicit user approval + rollback instructions for every remediation.
+- **Does Windows PC Doctor modify, delete, or install anything automatically?**  
+  No. All diagnostic scripts are verified **100% read-only** via PowerShell AST inspection in GitHub Actions CI. Optional tools (`osqueryi`, `gdu`, `czkawka_cli`, `smartctl`) are never auto-installed.
+- **Which AI coding agents and Windows versions are supported?**  
+  Works on Windows 10 and Windows 11 (PowerShell 5.1+) with **Antigravity**, **Claude Code**, **Cursor**, **Codex CLI**, **Gemini CLI**, or standalone via PowerShell.
 
 ---
 

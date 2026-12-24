@@ -1,0 +1,36 @@
+# Windows PC Doctor (v2.1.0)
+
+> Modular, strictly read-only-first Windows 10/11 diagnostic, forensic crash-solving, and cross-module root-cause correlation AI Agent Skill Suite for Antigravity, Claude Code, Cursor, Codex CLI, and Gemini CLI.
+
+## Canonical Repository
+- GitHub: https://github.com/KHALEDRABBAH/windows-pc-doctor
+- License: MIT
+- Platforms: Windows 10, Windows 11 (PowerShell 5.1+ / PowerShell 7+)
+- Companion Portable Cleaner: https://github.com/KHALEDRABBAH/universal-windows-cleanup
+
+## Core Capabilities & Verified Architecture
+- **6 Independent Read-Only Diagnostic Skills (Structured JSON):**
+  - `skills/security-audit/` — Windows Defender status & signature age, public TCP listeners, Startup Authenticode signatures/orphans, optional `osqueryi --json` execution.
+  - `skills/disk-space-audit/` — Volume free space & bus types (NVMe/SATA/USB), targeted safe cache sizing, opt-in `-DeepScan` with real `gdu` / `czkawka_cli` execution.
+  - `skills/performance-audit/` — Lightweight `psutil` CPU telemetry, `powercfg` PCIe ASPM & USB Selective Suspend, 14-day Event Logs (`2004` OOM, current-boot `WHEA-17`, USB-attributed `51/129/153`, `4101` TDR, `WER 0x193/0x141`), passive `LibreHardwareMonitor` WMI read.
+  - `skills/ram-audit/` — `psutil` + Windows CIM Commit Charge, honest 3-state RAM channel detection (`dual_or_multi_channel_likely` / `single_channel_likely` / `unknown`), Pagefile Registry vs Active truth check (exposes silently ignored USB pagefiles).
+  - `skills/software-updates-audit/` — Strictly read-only `winget upgrade` inventory.
+  - `skills/hardware-health-audit/` — `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`, GPU/Battery inventory, optional elevated `smartctl -H -A -j` execution.
+- **Cross-Module Root-Cause Orchestrator (`scripts/correlate_and_report.ps1`):**
+  - Computes worst-case `overall_status` across ALL 6 modules, standalone critical/high findings, and correlations (never hides standalone criticals like disabled Defender or failing disks).
+  - Emits explicit `confidence` tiers (`confirmed`, `likely`, `inconclusive`) to prevent false-positive root-cause claims.
+  - Every proposed fix enforces a 6-field contract: `evidence`, `expected_impact`, `risks`, `prerequisites`, `user_approval_required`, `rollback_instructions`.
+
+## Key Documentation
+- [README.md](./README.md) — Full English overview, installation, longitudinal results, and FAQ
+- [README.ar.md](./README.ar.md) — Full Arabic documentation
+- [docs/TOOL_EVALUATION_MATRIX.md](./docs/TOOL_EVALUATION_MATRIX.md) — Inspection & selection rationale for 12 open-source repositories
+- [docs/CORRELATION_RULES.md](./docs/CORRELATION_RULES.md) — Cross-module correlation rules and anti-false-positive logic
+- [schemas/module-output.schema.json](./schemas/module-output.schema.json) — Shared JSON contract for all 6 modules
+- [examples/anonymized-audit-archive/unified_health_report.sample.json](./examples/anonymized-audit-archive/unified_health_report.sample.json) — Independently verifiable sanitized JSON report sample
+- [tests/validate-skill.ps1](./tests/validate-skill.ps1) — CI-enforced AST read-only safety, schema conformance, synthetic fixture regression, and zero-PII tests
+
+## Safety & Anti-Pattern Boundaries
+- Strictly read-only by default (verified via PowerShell AST `CommandAst` inspection in GitHub Actions CI).
+- Never recommends arbitrary registry tweaks, forced RAM cleaners, blind Windows service disabling, deleting `C:\Windows\Prefetch`, or deleting `%USERPROFILE%\.cache`.
+- Safe installer (`install.ps1`) backs up previous skill versions before updating and installs a standalone Shared Runtime (`%USERPROFILE%\.windows-pc-doctor-runtime`).

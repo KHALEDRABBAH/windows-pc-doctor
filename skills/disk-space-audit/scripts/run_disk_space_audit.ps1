@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Independent Skill 2 - Strictly Read-Only Disk Space Audit (Structured JSON).
+    Independent Skill 2 - Strictly Read-Only Disk Space Audit (Structured JSON, v2.1.0).
 #>
 [CmdletBinding()]
 param(
     [string]$OutputPath = (Join-Path $PSScriptRoot '..\..\reports\disk-space-audit.json'),
-    [switch]$DeepScan
+    [switch]$DeepScan,
+    [string]$DeepScanPath = $env:USERPROFILE
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -17,13 +18,14 @@ $findings = @()
 $limitations = @()
 $skippedAdmin = @()
 
-# 1. Volume inventory with bus type (NVMe / SATA / USB)
+# 1. Volume inventory with bus type & physical disk number
 $volumes = @()
 Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | Sort-Object DriveLetter | ForEach-Object {
     $dl = [string]$_.DriveLetter
     $part = Get-Partition -DriveLetter $dl -ErrorAction SilentlyContinue
     $disk = if ($part) { Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue } else { $null }
     $bus = if ($disk) { [string]$disk.BusType } else { 'Unknown' }
+    $diskNum = if ($disk) { [int]$disk.Number } else { -1 }
     $sizeGB = [math]::Round($_.Size / 1GB, 2)
     $freeGB = [math]::Round($_.SizeRemaining / 1GB, 2)
     $freePct = if ($_.Size -gt 0) { [math]::Round(($_.SizeRemaining / $_.Size) * 100, 1) } else { 0 }
@@ -32,6 +34,7 @@ Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | Sor
         label = [string]$_.FileSystemLabel
         filesystem = [string]$_.FileSystem
         bus_type = $bus
+        disk_number = $diskNum
         size_gb = $sizeGB
         free_gb = $freeGB
         free_pct = $freePct
@@ -58,11 +61,11 @@ Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | Sor
 
 $toolsUsed += [ordered]@{
     name = 'Windows Storage Cmdlets (Get-Volume/Get-Disk)'
-    source = 'Native Windows'; available = $true; version = $os.BuildNumber
+    source = 'Native Windows'; available = $true; version = [string]$os.BuildNumber
     command_executed = 'Get-Volume; Get-Partition; Get-Disk'
 }
 
-# 2. Targeted lightweight cache measurements (zero full-disk crawl in light mode)
+# 2. Targeted lightweight cache measurements
 function Get-FolderSizeMB([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return 0 }
     $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
@@ -93,21 +96,64 @@ if ($userTempMB -ge 1024) {
     }
 }
 
-# 3. Optional DeepScan tool checks (gdu / czkawka_cli)
-foreach ($optTool in @(
-    @{ Name = 'gdu'; Source = 'dundee/gdu' },
-    @{ Name = 'czkawka_cli'; Source = 'qarmin/czkawka' }
-)) {
-    $cmd = Get-Command $optTool.Name -ErrorAction SilentlyContinue
-    $toolsUsed += [ordered]@{
-        name = $optTool.Name; source = $optTool.Source; available = [bool]$cmd
-        version = ''
-        command_executed = if ($DeepScan -and $cmd) { 'available for opt-in deep scan' } else { 'skipped in light mode (opt-in -DeepScan only)' }
+# 3. Optional DeepScan REAL execution (gdu / czkawka_cli when installed + -DeepScan requested)
+$deepResults = [ordered]@{ ran = [bool]$DeepScan; engine = 'none'; target = $DeepScanPath; top_entries = @() }
+$gduCmd = Get-Command gdu -ErrorAction SilentlyContinue
+$czkCmd = Get-Command czkawka_cli -ErrorAction SilentlyContinue
+
+if ($DeepScan) {
+    if ($gduCmd) {
+        $gduVer = ((& gdu --version 2>&1) -join ' ').Trim()
+        $gduJson = (& gdu -n -o - $DeepScanPath 2>$null) -join "`n"
+        $toolsUsed += [ordered]@{
+            name = 'gdu'; source = 'dundee/gdu'; available = $true; version = $gduVer
+            command_executed = "gdu -n -o - `"$DeepScanPath`""
+        }
+        $deepResults.engine = 'gdu'
+        if ($LASTEXITCODE -eq 0 -and $gduJson) {
+            try {
+                $parsed = $gduJson | ConvertFrom-Json
+                $deepResults.top_entries = @($parsed | Select-Object -First 15)
+            } catch {}
+        }
+    } else {
+        $toolsUsed += [ordered]@{
+            name = 'gdu'; source = 'dundee/gdu'; available = $false; version = ''
+            command_executed = 'not installed (bounded PowerShell deep fallback used)'
+        }
+        $deepResults.engine = 'powershell-fallback'
+        $deepResults.top_entries = @(Get-ChildItem -LiteralPath $DeepScanPath -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $b = (Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            [ordered]@{ name = $_.Name; size_gb = [math]::Round($b / 1GB, 2) }
+        } | Sort-Object { $_.size_gb } -Descending | Select-Object -First 15)
     }
+
+    if ($czkCmd) {
+        $czkVer = ((& czkawka_cli --version 2>&1) -join ' ').Trim()
+        $tmpBig = Join-Path $env:TEMP 'wpd_czkawka_big.json'
+        & czkawka_cli big -d $DeepScanPath -n 10 --pretty-file-to-save $tmpBig 2>$null | Out-Null
+        $toolsUsed += [ordered]@{
+            name = 'czkawka_cli'; source = 'qarmin/czkawka'; available = $true; version = $czkVer
+            command_executed = "czkawka_cli big -d `"$DeepScanPath`" -n 10 --pretty-file-to-save <temp>"
+        }
+    } else {
+        $toolsUsed += [ordered]@{
+            name = 'czkawka_cli'; source = 'qarmin/czkawka'; available = $false; version = ''
+            command_executed = 'not installed'
+        }
+    }
+} else {
+    $toolsUsed += [ordered]@{
+        name = 'gdu'; source = 'dundee/gdu'; available = [bool]$gduCmd; version = ''
+        command_executed = 'skipped in light mode (opt-in -DeepScan only)'
+    }
+    $toolsUsed += [ordered]@{
+        name = 'czkawka_cli'; source = 'qarmin/czkawka'; available = [bool]$czkCmd; version = ''
+        command_executed = 'skipped in light mode (opt-in -DeepScan only)'
+    }
+    $limitations += 'Light mode avoids full-disk recursive crawls to keep I/O low; pass -DeepScan for gdu/czkawka tree & large-file analysis.'
 }
-if (-not $DeepScan) {
-    $limitations += 'Light mode avoids full-disk recursive crawls to keep I/O low; pass -DeepScan for duplicate/tree analysis.'
-}
+
 if (-not $isAdmin) {
     $skippedAdmin += 'C:\Windows\Temp full read access & fsutil dirty query on system volume C:'
 }
@@ -137,6 +183,7 @@ $payload = [ordered]@{
             windows_temp_mb = $winTempMB
             software_distribution_download_mb = $swDistMB
         }
+        deep_scan = $deepResults
     }
     findings = $findings
     limitations = $limitations
