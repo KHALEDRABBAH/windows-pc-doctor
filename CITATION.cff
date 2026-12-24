@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use Windows PC Doctor in your workflows, articles, or agent evaluations, please cite it as below."
 title: "Windows PC Doctor: Modular Read-Only AI Agent Diagnostic & Root-Cause Correlation Suite"
-version: "2.1.0"
+version: "2.1.1"
 date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/KHALEDRABBAH/windows-pc-doctor"

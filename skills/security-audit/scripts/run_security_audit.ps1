@@ -153,15 +153,36 @@ if ($orphans.Count -gt 0) {
     }
 }
 
-# 4. Real optional osqueryi execution (when installed; never auto-installed)
+# 4. Real optional osqueryi execution + deduplicated cross-check into findings
 $osqItems = @()
+$osqExtraMissing = @()
 $osq = Get-Command osqueryi -ErrorAction SilentlyContinue
 if ($osq) {
     $osqVer = ((& osqueryi --version 2>&1) -join ' ').Trim()
     $osqSql = 'SELECT name, path, status FROM startup_items LIMIT 50;'
     $osqRaw = (& osqueryi --json $osqSql 2>$null) -join "`n"
     if ($LASTEXITCODE -eq 0 -and $osqRaw) {
-        try { $osqItems = @($osqRaw | ConvertFrom-Json) } catch {}
+        try {
+            $osqItems = @($osqRaw | ConvertFrom-Json)
+            $knownExes = @($startupEntries | Where-Object { $_.exe } | ForEach-Object { $_.exe.ToLowerInvariant() })
+            foreach ($oi in $osqItems) {
+                if ($oi.path -and ($oi.path -match '^"?([^"]+\.exe)')) {
+                    $oExe = $Matches[1]
+                    if (($knownExes -notcontains $oExe.ToLowerInvariant()) -and (-not (Test-Path -LiteralPath $oExe))) {
+                        $osqExtraMissing += "$($oi.name) -> $oExe"
+                    }
+                }
+            }
+            if ($osqExtraMissing.Count -gt 0) {
+                $findings += [ordered]@{
+                    id = 'SEC-OSQ-001'; severity = 'low'; category = 'startup-hygiene'
+                    title = "osqueryi detected $($osqExtraMissing.Count) additional startup item(s) with missing targets"
+                    evidence = ($osqExtraMissing -join '; ')
+                    impact = 'Leftover startup references outside standard Run keys (e.g., Startup folders).'
+                    signals = @('osquery_startup_orphans')
+                }
+            }
+        } catch {}
     }
     $toolsUsed += [ordered]@{
         name = 'osqueryi'; source = 'osquery/osquery'; available = $true

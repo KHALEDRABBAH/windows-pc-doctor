@@ -1,7 +1,7 @@
-# 🩺 Windows PC Doctor `v2.1.0` — Modular AI Agent Diagnostic Suite
+# 🩺 Windows PC Doctor `v2.1.1` — Modular AI Agent Diagnostic Suite
 
 [![CI](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml)
-[![Release: v2.1.0](https://img.shields.io/badge/Release-v2.1.0-2563EB.svg)](./CHANGELOG.md)
+[![Release: v2.1.1](https://img.shields.io/badge/Release-v2.1.1-2563EB.svg)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6.svg)](#)
 [![Agent Skills Standard](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Claude%20%7C%20Cursor%20%7C%20Codex-7C3AED.svg)](#installation--quick-run)

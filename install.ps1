@@ -55,17 +55,24 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 Write-Host "Installing Windows PC Doctor v2.1.0 ($($skillDirs.Count) skills + Shared Runtime)..." -ForegroundColor Cyan
 
-# 1. Install Standalone Shared Runtime (scripts, schemas, docs, skills)
+# 1. Install Standalone Shared Runtime with Timestamped Backup (never blind delete!)
 if (-not (Test-Path $RuntimeDir)) { New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null }
+$rtBackup = Join-Path $RuntimeDir ".backups\$stamp"
+$rtBackedUp = 0
 foreach ($sub in @('scripts', 'schemas', 'docs', 'skills')) {
     $srcSub = Join-Path $PSScriptRoot $sub
     $dstSub = Join-Path $RuntimeDir $sub
     if (Test-Path $srcSub) {
-        if (Test-Path $dstSub) { Remove-Item -LiteralPath $dstSub -Recurse -Force }
+        if (Test-Path $dstSub) {
+            if (-not (Test-Path $rtBackup)) { New-Item -ItemType Directory -Path $rtBackup -Force | Out-Null }
+            Move-Item -LiteralPath $dstSub -Destination (Join-Path $rtBackup $sub) -Force
+            $rtBackedUp++
+        }
         Copy-Item -Path $srcSub -Destination $dstSub -Recurse -Force
     }
 }
-Write-Host ("  [OK] shared-runtime -> {0}" -f $RuntimeDir) -ForegroundColor Green
+$rtNote = if ($rtBackedUp -gt 0) { " (backed up previous runtime to .backups\$stamp)" } else { "" }
+Write-Host ("  [OK] shared-runtime -> {0}{1}" -f $RuntimeDir, $rtNote) -ForegroundColor Green
 
 # 2. Install Skills with Safe Timestamped Backups (never blind delete!)
 foreach ($key in $selected) {

@@ -1,7 +1,7 @@
-# 🩺 Windows PC Doctor `v2.1.0` — منظومة فحص وتشخيص وصيانة ويندوز المعيارية (AI Agent Suite)
+# 🩺 Windows PC Doctor `v2.1.1` — منظومة فحص وتشخيص وصيانة ويندوز المعيارية (AI Agent Suite)
 
 [![CI](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/KHALEDRABBAH/windows-pc-doctor/actions/workflows/ci.yml)
-[![Release: v2.1.0](https://img.shields.io/badge/Release-v2.1.0-2563EB.svg)](./CHANGELOG.md)
+[![Release: v2.1.1](https://img.shields.io/badge/Release-v2.1.1-2563EB.svg)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6.svg)](#)
 [![Read-Only First](https://img.shields.io/badge/Safety-فحص%20قراءة%20فقط%20مُوثق%20بالـ%20AST-16A34A.svg)](#قوانين-الأمان-الحديدية)

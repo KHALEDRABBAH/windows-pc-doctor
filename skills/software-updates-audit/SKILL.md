@@ -17,7 +17,8 @@ description: >-
 .\scripts\run_software_updates_audit.ps1 -OutputPath ..\..\reports\software-updates-audit.json
 ```
 
-## Permissions, Limitations & Side Effects
+## Permissions, Limitations & Scope Boundaries
 - **Permissions:** Standard User.
-- **Limitations:** Requires network connectivity to refresh the winget catalog; apps installed outside winget/ARP or reporting `Unknown` version cannot be diffed automatically.
+- **Scope Boundary:** Audits **user-space application updates** registered in `winget`/ARP only. Does **NOT** cover Windows OS Cumulative Updates (Windows Update), Microsoft Store auto-updates, GPU/chipset device drivers, BIOS/UEFI firmware, or OEM updaters (e.g., Dell Command Update / Lenovo Vantage).
+- **Limitations:** Requires network connectivity to refresh the winget catalog; apps reporting `Unknown` version cannot be diffed automatically.
 - **Side Effects:** Refreshes local winget index cache if expired; installs/modifies ZERO packages.

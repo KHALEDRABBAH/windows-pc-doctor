@@ -130,11 +130,13 @@ if ($DeepScan) {
 
     if ($czkCmd) {
         $czkVer = ((& czkawka_cli --version 2>&1) -join ' ').Trim()
-        $tmpBig = Join-Path $env:TEMP 'wpd_czkawka_big.json'
-        & czkawka_cli big -d $DeepScanPath -n 10 --pretty-file-to-save $tmpBig 2>$null | Out-Null
+        # Stream read-only stdout directly (zero temp files left behind!)
+        $czkOut = @(& czkawka_cli big -d $DeepScanPath -n 10 2>$null)
+        $czkEntries = @($czkOut | Where-Object { $_ -match '\S' -and $_ -notmatch '^(Found|Biggest|---)' } | Select-Object -First 10)
+        $deepResults['czkawka_largest_files'] = $czkEntries
         $toolsUsed += [ordered]@{
             name = 'czkawka_cli'; source = 'qarmin/czkawka'; available = $true; version = $czkVer
-            command_executed = "czkawka_cli big -d `"$DeepScanPath`" -n 10 --pretty-file-to-save <temp>"
+            command_executed = "czkawka_cli big -d `"$DeepScanPath`" -n 10"
         }
     } else {
         $toolsUsed += [ordered]@{

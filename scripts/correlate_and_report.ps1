@@ -9,12 +9,18 @@ param(
     [switch]$RunAllModules,
     [switch]$DeepScan,
     [int]$EventWindowDays = 14,
+    [int]$MaxAgeHours = 24,
     [string]$ReportsDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'reports')
 )
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path $ReportsDir)) { New-Item -ItemType Directory -Path $ReportsDir -Force | Out-Null }
+
+$runId = [guid]::NewGuid().ToString('N').Substring(0, 12)
+$runStartUtc = (Get-Date).ToUniversalTime().AddSeconds(-2)
+$failedModules = @()
+$staleWarnings = @()
 
 $moduleScripts = [ordered]@{
     'security-audit'         = Join-Path $root 'skills\security-audit\scripts\run_security_audit.ps1'
@@ -26,26 +32,53 @@ $moduleScripts = [ordered]@{
 }
 
 if ($RunAllModules) {
-    Write-Host "Running 6 independent read-only diagnostic modules..." -ForegroundColor Cyan
+    Write-Host "Running 6 independent read-only diagnostic modules (run_id=$runId)..." -ForegroundColor Cyan
     foreach ($kv in $moduleScripts.GetEnumerator()) {
-        $outFile = Join-Path $ReportsDir "$($kv.Key).json"
+        $finalFile = Join-Path $ReportsDir "$($kv.Key).json"
+        $tmpFile   = Join-Path $ReportsDir "$($kv.Key).$runId.tmp.json"
+        $global:LASTEXITCODE = 0
         if ($kv.Key -eq 'performance-audit') {
-            & $kv.Value -Days $EventWindowDays -OutputPath $outFile | Out-Null
+            & $kv.Value -Days $EventWindowDays -OutputPath $tmpFile | Out-Null
         } elseif ($kv.Key -eq 'disk-space-audit' -and $DeepScan) {
-            & $kv.Value -DeepScan -OutputPath $outFile | Out-Null
+            & $kv.Value -DeepScan -OutputPath $tmpFile | Out-Null
         } else {
-            & $kv.Value -OutputPath $outFile | Out-Null
+            & $kv.Value -OutputPath $tmpFile | Out-Null
         }
-        Write-Host ("  [OK] {0,-24} -> {1}" -f $kv.Key, $outFile) -ForegroundColor Green
+        $modExit = $LASTEXITCODE
+        $freshOk = $false
+        if ($modExit -eq 0 -and (Test-Path -LiteralPath $tmpFile)) {
+            try {
+                $chk = Get-Content -LiteralPath $tmpFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $ts = [DateTimeOffset]::Parse([string]$chk.timestamp_utc).UtcDateTime
+                if ($chk.module -eq $kv.Key -and $ts -ge $runStartUtc) { $freshOk = $true }
+            } catch {}
+        }
+        if ($freshOk) {
+            Move-Item -LiteralPath $tmpFile -Destination $finalFile -Force
+            Write-Host ("  [OK]   {0,-24} -> {1}" -f $kv.Key, $finalFile) -ForegroundColor Green
+        } else {
+            $failedModules += $kv.Key
+            Write-Host ("  [FAIL] {0,-24} (exit=$modExit; refusing to reuse stale report)" -f $kv.Key) -ForegroundColor Red
+        }
+    }
+    if ($failedModules.Count -gt 0) {
+        throw "Diagnostic run $runId aborted: module(s) failed or produced invalid/stale output: $($failedModules -join ', ')"
     }
 }
 
-# Load all 6 structured JSON reports
+# Load all 6 structured JSON reports with freshness validation
 $data = [ordered]@{}
 foreach ($name in $moduleScripts.Keys) {
     $path = Join-Path $ReportsDir "$name.json"
     if (-not (Test-Path $path)) { throw "Missing module output: $path (run with -RunAllModules)" }
-    $data[$name] = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $obj = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    try {
+        $ageHrs = [math]::Round(((Get-Date).ToUniversalTime() - [DateTimeOffset]::Parse([string]$obj.timestamp_utc).UtcDateTime).TotalHours, 1)
+        if ($ageHrs -gt $MaxAgeHours) {
+            $staleWarnings += "Module '$name' JSON is ${ageHrs}h old (exceeds MaxAgeHours=$MaxAgeHours); re-run with -RunAllModules for fresh telemetry."
+        }
+    } catch {}
+    $data[$name] = $obj
 }
 
 $sec  = $data['security-audit']
@@ -127,11 +160,11 @@ $lowUsbVols  = @($disk.metrics.volumes | Where-Object { $_.bus_type -eq 'USB' -a
 if ($hw.metrics.has_external_usb_disk -and $usbDiskEv -gt 0) {
     $usbSummary = if ($lowUsbVols.Count -gt 0) { ($lowUsbVols | ForEach-Object { "$($_.drive) $($_.free_gb)GB/$($_.free_pct)%" }) -join ', ' } else { 'none <5%' }
     $correlated += [ordered]@{
-        id = 'CORR-002'; severity = 'high'; confidence = 'confirmed'
+        id = 'CORR-002'; severity = 'high'; confidence = 'likely'
         title = 'External USB Storage Bus Instability'
         modules = @('hardware-health-audit', 'disk-space-audit', 'performance-audit')
         evidence = "USB-attributed Disk/UASPStor events=$usbDiskEv (total 51/129/153=$diskIoCount); USB_Suspend_AC_Off=$($perf.metrics.usb_selective_suspend_ac_off); Near-full USB volumes: $usbSummary"
-        root_cause = 'Confirmed USB storage bus/cable resets (UASPStor/USBSTOR/USB disk number match) causing mid-session I/O stalls.'
+        root_cause = 'USB storage resets detected on external disk (root cause may be USB cable, port power, USB bridge chip, or drive; Event Logs alone cannot isolate cable vs bridge).'
     }
     Add-ProposedFix -Id 'FIX-002' -Priority 1 -Severity 'high' `
         -Title 'Stabilize external USB disk connection (direct high-power port/cable) and free >=10% space on near-full USB volumes' `
@@ -157,13 +190,13 @@ $werGpu = [int]$perf.metrics.event_counts_last_days.wer_0x193 + [int]$perf.metri
 $wheaMid = [int]$perf.metrics.event_counts_last_days.whea_17_mid_session
 if ($hw.metrics.has_discrete_gpu -and ($wheaMid -gt 0 -or $werGpu -ge 10)) {
     $gpuNames = ($hw.metrics.gpus | ForEach-Object { $_.name }) -join '; '
-    $conf = if ($wheaMid -gt 0 -and -not $perf.metrics.pcie_aspm_ac_off) { 'confirmed' } else { 'likely' }
+    $conf = 'likely'
     $correlated += [ordered]@{
         id = 'CORR-003'; severity = 'high'; confidence = $conf
         title = 'Discrete GPU Watchdog Timeouts (WER 0x193 / 0x141) or Mid-Session PCIe Faults'
         modules = @('performance-audit', 'hardware-health-audit')
         evidence = "GPUs: $gpuNames; WER 0x193=$($perf.metrics.event_counts_last_days.wer_0x193), 0x141=$($perf.metrics.event_counts_last_days.wer_0x141); Current-boot WHEA-17 mid-session=$wheaMid; ASPM_AC_Off=$($perf.metrics.pcie_aspm_ac_off)"
-        root_cause = if (-not $perf.metrics.pcie_aspm_ac_off -and $wheaMid -gt 0) { 'Aggressive PCIe ASPM on AC causing mid-session WHEA-17 bus faults.' } else { 'GPU watchdog timeouts under high VRAM/3D load or competing overlays (ASPM on AC is already off).' }
+        root_cause = if (-not $perf.metrics.pcie_aspm_ac_off -and $wheaMid -gt 0) { 'Mid-session WHEA-17 faults coincide with active PCIe ASPM on AC (verify by disabling ASPM on AC and re-measuring).' } else { 'GPU watchdog timeouts under high VRAM/3D load or competing overlays (ASPM on AC is already off).' }
     }
     Add-ProposedFix -Id 'FIX-003' -Priority 2 -Severity 'high' `
         -Title 'Keep overlapping GPU overlays disabled, cap in-game texture/shadow cache to fit VRAM, and verify PCIe ASPM=Off on AC' `
@@ -287,10 +320,10 @@ foreach ($mName in $data.Keys) {
                     -Prerequisites 'Administrator privileges or Windows Security UI.' `
                     -UserApprovalRequired $true `
                     -RollbackInstructions 'Can be toggled in Windows Security -> Virus & threat protection settings.'
-            } elseif ($f.id -eq 'HW-001') {
-                Add-ProposedFix -Id 'FIX-HW-001' -Priority 1 -Severity 'critical' `
-                    -Title 'Back up all data from unhealthy physical disk immediately' `
-                    -RootCauseId 'HW-001' -Evidence $f.evidence `
+            } elseif ($f.id -in @('HW-001', 'HW-SMART-FAIL')) {
+                Add-ProposedFix -Id "FIX-$($f.id)" -Priority 1 -Severity 'critical' `
+                    -Title 'Back up all data from unhealthy/SMART-failing physical disk immediately' `
+                    -RootCauseId $f.id -Evidence $f.evidence `
                     -ExpectedImpact 'Prevents permanent data loss ahead of imminent drive failure.' `
                     -Risks 'Continuing heavy writes on a failing drive accelerates degradation.' `
                     -Prerequisites 'Healthy backup destination drive.' `
@@ -325,6 +358,7 @@ $overall = switch ($maxRank) {
 
 $unified = [ordered]@{
     schema_version = '1.1.0'
+    run_id = $runId
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     overall_status = $overall
     host = $ram.host
@@ -340,7 +374,7 @@ $unified = [ordered]@{
     correlated_root_causes = $correlated
     prioritized_fixes = @($proposedFixes | Sort-Object { $_.priority })
     limitations_summary = @(
-        $sec.limitations + $disk.limitations + $perf.limitations + $ram.limitations + $upd.limitations + $hw.limitations |
+        $staleWarnings + $sec.limitations + $disk.limitations + $perf.limitations + $ram.limitations + $upd.limitations + $hw.limitations |
         Where-Object { $_ } | Select-Object -Unique
     )
 }

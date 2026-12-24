@@ -8,11 +8,20 @@ on:
 
 jobs:
   validate:
-    name: AST Safety, Schema, Fixtures & Zero-PII Validation
+    name: AST Safety, Draft 2020-12 JSON Schema, All-6 Live Modules & Regressions
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python for Draft 2020-12 JSON Schema Validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install jsonschema & psutil
+        shell: powershell
+        run: python -m pip install --quiet jsonschema psutil
 
       - name: Run full validation & regression test suite
         shell: powershell

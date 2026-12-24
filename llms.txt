@@ -1,4 +1,4 @@
-# Windows PC Doctor (v2.1.0)
+# Windows PC Doctor (v2.1.1)
 
 > Modular, strictly read-only-first Windows 10/11 diagnostic, forensic crash-solving, and cross-module root-cause correlation AI Agent Skill Suite for Antigravity, Claude Code, Cursor, Codex CLI, and Gemini CLI.
 

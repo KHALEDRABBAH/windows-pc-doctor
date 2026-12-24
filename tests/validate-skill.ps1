@@ -22,15 +22,37 @@ function Assert-Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
     }
 }
 
-function Test-ModuleJsonSchema([object]$Obj, [string]$ExpectedModule) {
+function Test-ModuleJsonSchema([string]$JsonPath, [string]$ExpectedModule) {
+    $schemaPath = Join-Path $root 'schemas\module-output.schema.json'
+    # 1. Deep structural validation in PowerShell (always runs)
+    $Obj = Get-Content -LiteralPath $JsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $req = @('module','schema_version','timestamp_utc','host','mode','tools_used','permissions','status','metrics','findings','limitations')
     foreach ($k in $req) {
         if ($null -eq $Obj.PSObject.Properties[$k]) { return "Missing required field '$k'" }
     }
     if ($Obj.module -ne $ExpectedModule) { return "Module mismatch: $($Obj.module) != $ExpectedModule" }
+    if ($Obj.schema_version -ne '1.0.0') { return "Invalid schema_version: $($Obj.schema_version)" }
     if ($Obj.status -notin @('healthy','info','warning','critical')) { return "Invalid status enum: $($Obj.status)" }
     if ($Obj.mode -notin @('read-only-light','read-only-deep')) { return "Invalid mode enum: $($Obj.mode)" }
-    if ($null -eq $Obj.host.os -or $null -eq $Obj.host.is_admin) { return "Missing host fields" }
+    if ($null -eq $Obj.host.os -or $null -eq $Obj.host.os_build -or $null -eq $Obj.host.is_admin) { return "Missing host fields" }
+    if ($null -eq $Obj.permissions.ran_elevated -or $null -eq $Obj.permissions.PSObject.Properties['elevated_only_checks_skipped']) { return "Missing permissions fields" }
+    foreach ($t in @($Obj.tools_used)) {
+        foreach ($tk in @('name','source','available','command_executed')) {
+            if ($null -eq $t.PSObject.Properties[$tk]) { return "tools_used item missing '$tk'" }
+        }
+    }
+    foreach ($f in @($Obj.findings)) {
+        foreach ($fk in @('id','severity','category','title','evidence','impact')) {
+            if ($null -eq $f.PSObject.Properties[$fk]) { return "finding item missing '$fk'" }
+        }
+        if ($f.severity -notin @('info','low','medium','high','critical')) { return "Invalid finding severity: $($f.severity)" }
+    }
+    # 2. Full Draft 2020-12 JSON Schema Validation via Python jsonschema when installed (always active in CI!)
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        $pyCheck = & python -c "import json, sys; import jsonschema; s=json.load(open(sys.argv[1], encoding='utf-8')); d=json.load(open(sys.argv[2], encoding='utf-8')); jsonschema.Draft202012Validator(s).validate(d); print('SCHEMA_OK')" $schemaPath $JsonPath 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($pyCheck -join '') -match 'SCHEMA_OK') { return '' }
+        if (($pyCheck -join '') -notmatch 'No module named') { return "Draft202012Validator failed: $($pyCheck -join ' ')" }
+    }
     return ''
 }
 
@@ -113,22 +135,26 @@ foreach ($b in $batFiles) {
     Assert-Check ("BAT embedded PS valid AST: {0}" -f $b.Name) ($psErrCount -eq 0)
 }
 
-# 7. Live Smoke Execution + Real JSON Schema Conformance Validation
+# 7. Live Smoke Execution + Full JSON Schema Conformance Validation across ALL 6 Modules
 $smokeDir = Join-Path $env:TEMP ("wpd_smoke_" + [guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
 try {
-    foreach ($sm in @(
-        @{ Mod = 'ram-audit'; Script = 'skills\ram-audit\scripts\run_ram_audit.ps1' },
-        @{ Mod = 'hardware-health-audit'; Script = 'skills\hardware-health-audit\scripts\run_hardware_health_audit.ps1' }
-    )) {
+    $allSix = @(
+        @{ Mod = 'security-audit';         Script = 'skills\security-audit\scripts\run_security_audit.ps1' },
+        @{ Mod = 'disk-space-audit';       Script = 'skills\disk-space-audit\scripts\run_disk_space_audit.ps1' },
+        @{ Mod = 'performance-audit';      Script = 'skills\performance-audit\scripts\run_performance_audit.ps1' },
+        @{ Mod = 'ram-audit';              Script = 'skills\ram-audit\scripts\run_ram_audit.ps1' },
+        @{ Mod = 'software-updates-audit'; Script = 'skills\software-updates-audit\scripts\run_software_updates_audit.ps1' },
+        @{ Mod = 'hardware-health-audit';  Script = 'skills\hardware-health-audit\scripts\run_hardware_health_audit.ps1' }
+    )
+    foreach ($sm in $allSix) {
         $outJ = Join-Path $smokeDir "$($sm.Mod).json"
         & (Join-Path $root $sm.Script) -OutputPath $outJ | Out-Null
         $okEx = Test-Path $outJ
         Assert-Check "Live smoke execution: $($sm.Mod)" $okEx
         if ($okEx) {
-            $parsed = Get-Content $outJ -Raw -Encoding UTF8 | ConvertFrom-Json
-            $errMsg = Test-ModuleJsonSchema $parsed $sm.Mod
-            Assert-Check "Live JSON schema conformance: $($sm.Mod)" ($errMsg -eq '') $errMsg
+            $errMsg = Test-ModuleJsonSchema $outJ $sm.Mod
+            Assert-Check "Full JSON schema conformance: $($sm.Mod)" ($errMsg -eq '') $errMsg
         }
     }
 } finally {
@@ -223,6 +249,22 @@ foreach ($fx in $u3.prioritized_fixes) {
     }
 }
 Assert-Check "Regression Contract: All generated fixes contain all 6 mandatory fields" ($u3.prioritized_fixes.Count -ge 4 -and $allContractOk)
+
+# Regression Test D (P0 v2.1.1): Disk HealthStatus=Unknown is INFO (NOT critical), smart_passed=false IS critical, stale JSON triggers warning + run_id present
+$s4 = New-BaseFixtures
+$s4['hardware-health-audit'].status = 'info'
+$s4['hardware-health-audit'].metrics.physical_disks = @(@{ friendly_name = 'USB Bridge'; bus_type = 'USB'; health_status = 'Unknown' })
+$s4['hardware-health-audit'].findings = @(@{ id = 'HW-004'; severity = 'info'; category = 'disk-smart-health'; title = 'Disk health Unknown'; evidence = 'HealthStatus=Unknown'; impact = 'Insufficient telemetry' })
+$s4['security-audit'].timestamp_utc = (Get-Date).ToUniversalTime().AddHours(-48).ToString('o')
+$u4 = Invoke-FixtureScenario $s4
+Assert-Check "Regression P0 Disk-Unknown: Unknown disk stays overall_status=info (NOT critical)" ($u4.overall_status -eq 'info') "got $($u4.overall_status)"
+Assert-Check "Regression P0 Stale-Guard: 48h old JSON emits stale warning & run_id" (($u4.run_id.Length -ge 8) -and (($u4.limitations_summary -join ' ') -match 'exceeds MaxAgeHours'))
+
+$s5 = New-BaseFixtures
+$s5['hardware-health-audit'].status = 'critical'
+$s5['hardware-health-audit'].findings = @(@{ id = 'HW-SMART-FAIL'; severity = 'critical'; category = 'disk-smart-health'; title = 'smartctl FAILED'; evidence = 'smart_status.passed=false'; impact = 'Backup now' })
+$u5 = Invoke-FixtureScenario $s5
+Assert-Check "Regression P0 SMART-Fail: smartctl failure yields overall_status=critical + FIX-HW-SMART-FAIL" (($u5.overall_status -eq 'critical') -and (@($u5.prioritized_fixes | Where-Object { $_.fix_id -eq 'FIX-HW-SMART-FAIL' }).Count -eq 1))
 
 # 9. Zero-PII / Zero-Personal-Data Leak Audit across entire repo
 $piiPatterns = @(

@@ -2,6 +2,15 @@
 
 All notable changes to **Windows PC Doctor** will be documented in this file.
 
+## [2.1.1] - 2026-12-24
+
+### Fixed (Diagnostic Correctness & Reliability)
+- **P0 — Disk Health `Unknown` Separation & `smartctl` SMART Findings (`run_hardware_health_audit.ps1`):** Separates `Healthy`, `Warning` (`HW-003` medium), `Unhealthy/Failed` (`HW-001` critical), and `Unknown` (`HW-004` info — never misreports an unreadable USB bridge as a critical disk failure!). Also wires `smartctl` `smart_status.passed = false` directly into `HW-SMART-FAIL` (`critical`) + `FIX-HW-SMART-FAIL`.
+- **P0 — Stale Diagnostic Report Prevention (`correlate_and_report.ps1`):** Introduces per-run `run_id` and atomic run-scoped `.tmp.json` verification (checks exit code `0` + `timestamp_utc >= $runStartUtc` before replacing final module JSONs; refuses to silently reuse stale reports on module failure) plus `MaxAgeHours` freshness warnings.
+- **P1 — Shared Runtime Backup (`install.ps1`):** Backs up previous `%USERPROFILE%\.windows-pc-doctor-runtime` contents to `.backups\<timestamp>\` before upgrading (zero blind deletions).
+- **P1 — Full JSON Schema Validation & All-6 Live Module Smoke Tests (`validate-skill.ps1` + `ci.yml`):** Validates all 6 live module JSON outputs against `schemas/module-output.schema.json` (structural + Python `jsonschema.Draft202012Validator` in CI) and adds P0 regression tests for Disk `Unknown`, `smartctl` failure, and stale JSON detection.
+- **P1/P2 — Real Tool Output Merging & Scope Honesty:** Streams `czkawka_cli big` stdout directly into `deep_scan.czkawka_largest_files` (zero leftover temp files), cross-checks `osqueryi` startup items into deduplicated `SEC-OSQ-001` findings, tightens `CORR-002`/`CORR-003` causal confidence to `likely`, and documents `winget` user-space vs OS/driver/BIOS update boundaries.
+
 ## [2.1.0] - 2026-12-24
 
 ### Fixed (Production-Readiness Hardening)
